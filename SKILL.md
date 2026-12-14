@@ -21,7 +21,7 @@ description: Reusable workflow and offline scripts to unify the visual style, re
 |---|---|---|
 | SVG 系列图统一 + 素材内嵌 + 术语校准 + 配置导出 | `inspect_series.py` → `unify_svg_series.py` → `render_and_audit_series.py` | 本文件 |
 | 新增/替换第 N+1 张图，沿用已确认风格与素材 | 重跑 `unify_svg_series.py`，追加 `--style /app/output/unified_style.json --assets-map /app/output/reusable_assets_map.json` | `references/input-output-contract.md` |
-| 位图输入、或任务明确要求调用生图/图编模型 | 读取 `references/style-lock-and-imagegen-protocol.md`，按 `style_lock_prompt` 锁定风格并保留科学内容 | `references/style-lock-and-imagegen-protocol.md` |
+| 位图输入、或任务明确要求调用生图/图编模型 | 读取 `references/style-lock-and-imagegen-protocol.md`，实际调用 `resources.yaml` 提供的工具；用 `--image-generation-record` 绑定输出与哈希 | `references/style-lock-and-imagegen-protocol.md` |
 | `output_contract` 字段或文件名特殊、需要单独重装 `result.json` | `render_and_audit_series.py build-result /input /app/output --case /input/case.json` | `references/input-output-contract.md` |
 | 样式/素材/术语自动解析不全 | 在 `/app/work/` 写覆盖文件，通过 `--style`、`--assets-map` 或 `--terms` 传入后重跑 | `references/input-output-contract.md` |
 
@@ -53,7 +53,7 @@ python3 /skills/weekly-skill/scripts/inspect_series.py /input \
 - `style`：解析后的调色板、节点/连线/文字色、字体与线宽；
 - `assets`：素材清单、别名、适用图稿范围与数量要求；
 - `terms`、`required_files`、`required_fields`、`result_schemas`；
-- `resources`：`environment/resources.yaml` 中与生图/图编有关的线索及本地可用渲染器；
+- `resources`：`environment/resources.yaml` 中与生图/图编有关的线索，以及本地可用渲染器、Chromium 浏览器与 Python 模块；
 - `warnings`：非致命提示。
 
 如发现系列图被漏选、参考图被误选或素材范围不对，按 `references/input-output-contract.md` 调整参数或传入覆盖文件。
@@ -71,7 +71,7 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 2. 将 SVG 的 CSS/内联样式/呈现属性物化为统一风格，只改视觉属性，不移动几何对象；
 3. 按术语表替换标签文本（若提供），不改未授权术语；
 4. 按别名与多属性（`id`、`class`、`data-name`、`data-asset`、`inkscape:label`、`href` 等）匹配并内嵌外部素材，`data-series-icon` 标识的图标不计入科学节点；
-5. 输出统一后的 SVG、PNG 预览、`unified_style.json`、`reusable_assets_map.json`、按契约命名的样式/素材 JSON 别名，以及初始 `/app/output/result.json`。
+5. 输出统一后的 SVG、PNG 预览、`unified_style.json`、`reusable_assets_map.json`、按契约命名的样式/素材 JSON 别名，以及初始 `/app/output/result.json`；PNG 优先使用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、Chromium 等真实渲染后端，近似几何回退只作最后降级。
 
 新增或替换图稿复用既有风格时：
 
@@ -109,11 +109,38 @@ python3 /skills/weekly-skill/scripts/render_and_audit_series.py /input /app/outp
 - 调色板、描边宽度、字体族、字号、背景无离群值；
 - 必需素材已使用（含显式数量时逐图核对）；
 - PNG 预览存在、非空白且尺寸正确；
-- `result.json` 的 `case_id`、`figures`、`files`、契约要求字段与文件齐全。
+- `result.json` 的 `case_id`、`figures`、`files`、契约要求字段与文件齐全；`contract_fields_valid` 全部有效且 `contract_placeholder_fields` 为空，不把空占位当作已交付；
+- 位图或显式生图要求有真实的 `image_generation` 调用记录，输出路径与 SHA-256 一致；未执行时审计失败。
 
 `errors` 非空时退出码非 0，必须修正后重跑；仅有 `warnings` 时退出码为 0，但仍需阅读并把真实限制保留在 `limitations` 中。若可用视觉工具，打开 `/app/work/series_comparison_sheet.png` 做一次原始/统一并排目视确认。
 
-如对成品做了人工修订或用生图模型重生成了图稿，重装元数据后再审计：
+如对成品做了人工修订或用生图模型重生成了图稿，先写真实调用记录，再重装元数据并审计。记录只写实际调用的工具/模型和真实输出，不写凭据；`visual_review` 必须在实际目视核对后才填写：
+
+```json
+{
+  "tool": "实际图像工具名",
+  "model": "实际模型名或 null",
+  "calls": [{
+    "source": "figure.png",
+    "output": "figure_unified.png",
+    "status": "completed",
+    "visual_review": {
+      "labels_preserved": true,
+      "topology_preserved": true,
+      "assets_preserved": true,
+      "style_consistent": true
+    }
+  }]
+}
+```
+
+```bash
+python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
+  --case /input/case.json \
+  --image-generation-record /app/work/image_generation_record.json
+```
+
+没有调用记录时也可单独重建元数据：
 
 ```bash
 python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
@@ -126,9 +153,9 @@ python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /in
 
 1. `/app/output/result.json` 存在，`case_id` 与输入完全一致；
 2. `output_contract` 要求的每个文件都在 `/app/output` 下且非空；
-3. `result.json` 含全部要求字段；若案例规定了特殊字段结构，按 `case.json`/`task.md` 的具体说明补齐，不得删除已有字段；
-4. `result.json` 的 `figures` 中每个条目指向真实的 SVG/PNG 文件；
-5. 若任务要求 PNG 而环境无真实光栅化器，成品仍须存在，并在 `limitations` 中如实记录使用了何种回退；
+3. `result.json` 含全部要求字段；`contract_fields_valid` 不得有 `false`，`contract_placeholder_fields` 必须为空；若案例规定了特殊字段结构，按 `case.json`/`task.md` 的具体说明补齐，不得删除已有字段；
+4. `result.json` 的 `figures` 中每个条目指向真实的 SVG/PNG 文件；位图或显式生图任务的 `image_generation.status` 必须为 `completed`；
+5. 若任务要求 PNG 而环境无真实光栅化器，成品仍须存在，并在 `status` 与 `limitations` 中如实记录降级；不得把近似几何预览当作真实渲染；
 6. 不得在交付文件中写入账号、密码、令牌或 API Key。
 
 ## 文件与参数约定
