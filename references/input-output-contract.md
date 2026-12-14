@@ -129,15 +129,26 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 - `unified_style`、`style_config`、`style_config_path`、`reusable_assets_map`、`asset_mapping`、`asset_map`；
 - `metrics`：色板重合度、字号/线宽方差、节点守恒率、标签守恒率、术语命中率；
 - `limitations` 与 `warnings`；
+- `image_generation`：是否必须生图、执行状态、真实工具/模型与文件哈希绑定的调用记录；
 - `output_contract`、`style_lock_prompt`、`resources`、`raster_inputs`、`file_manifest`；
-- `contract_fields_present` 与 `contract_files_present`。
+- `contract_fields_present`、`contract_fields_valid`、`contract_placeholder_fields` 与 `contract_files_present`。
 
-若契约字段名不在默认别名表中，脚本会按 JSON Schema 类型放入空占位并在 `limitations` 报告；此时应读取 `case.json`/`task.md` 的具体说明，把该字段补成真实内容后运行：
+若契约字段名不在默认别名表中，脚本会按 JSON Schema 类型放入空占位，把字段列入 `contract_placeholder_fields`，将对应 `contract_fields_valid` 设为 `false` 并将状态设为 `partial`；审计会把它作为硬错误。此时应读取 `case.json`/`task.md` 的具体说明，把该字段补成真实内容后运行。没有 `jsonschema` 时，内置校验器仍检查 `required`、常见类型、嵌套 `properties`/`items`、`minItems`、`minLength`、数值范围和 `enum` 等常见规则。
 
 ```bash
 python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
   --case /input/case.json
 ```
+
+若图稿来自实际生图/图编工具，必须同时传入真实调用记录：
+
+```bash
+python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
+  --case /input/case.json \
+  --image-generation-record /app/work/image_generation_record.json
+```
+
+记录格式及视觉复核要求见 `style-lock-and-imagegen-protocol.md`。`image_generation.status` 可能为 `not_required`、`ready_for_model`、`required_unavailable`、`partially_completed` 或 `completed`；必需图稿未全部完成时，审计失败。
 
 再执行审计，直到 `errors: []`。
 
@@ -163,4 +174,5 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output 
 
 - 确定性 SVG 路径只改变视觉属性与素材嵌入，不重绘科学对象；对位图只能保真复制/包装并记录限制，像素级风格统一需生图/图编模型。
 - 复杂 SVG 特性（滤镜、渐变网格、外部字体、脚本动画）可能被拒绝或不支持；脚本会报告限制，不伪造成功。
-- 本地缺少 `jsonschema` 时无法执行 JSON Schema 完整校验，但会检查必需字段和文件是否存在并写入警告。
+- 本地缺少 `jsonschema` 时使用内置常见规则校验，不声称完成完整 JSON Schema 规范验证。
+- PNG 渲染优先调用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、svglib 或 Chromium；都不可用时才使用近似几何回退，并保留相应警告/限制。
