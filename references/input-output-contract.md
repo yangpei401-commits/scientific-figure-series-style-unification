@@ -1,0 +1,166 @@
+# 输入、输出契约与复用说明
+
+## 1. 运行时输入
+
+默认从 `/input` 读取：
+
+- `/input/task.md`：任务说明、案例特殊要求、可能写明的输出文件名或字段；
+- `/input/case.json`：结构化案例输入，通常包含 `case_id`、图稿清单、样式规则、素材映射、术语表与 `output_contract`；
+- 图稿文件（`.svg` / `.png` / `.jpg`）；
+- 样式/主题文件（`style.json`、`theme.yaml`、`style_config.json` 等）；
+- 素材映射与素材文件（`assets_map.json`、`assets/*.svg` 等）；
+- 术语表（`terms.csv`、`terms.json` 等）；
+- 参考图（`reference.svg` 或案例显式指定的参考文件）；
+- 可选 `environment/resources.yaml`：运行环境提供的工具/模型线索。
+
+脚本会递归扫描输入目录并兼容常见字段别名；若 `case.json` 显式列出图稿、素材、样式或契约，显式信息优先。
+
+## 2. 图稿清单与输出文件名
+
+`case.json` 中的图稿可能位于：
+
+- `figures`、`series`、`images`、`panels`、`diagrams`、`input_figures`、`sources`、`inputs`；
+- 或 `new_figure` / `new_figures` / `replacement_figure` / `replacement_figures`。
+
+每个图稿条目可以是路径字符串，也可以是对象，路径字段兼容 `path`、`file`、`source`、`input`、`filename`、`name`、`svg`、`png`；输出字段兼容 `output`、`output_svg`、`svg_output`、`output_png`、`png_output`、`target`、`output_path`。
+
+若条目没有显式输出名，脚本按以下顺序确定：
+
+1. `output_contract.required_files` 中与输入图稿同词干的 `.svg` / `.png`；
+2. 输出契约为每个图稿列出了同数量的文件时，按图稿顺序对应；
+3. 默认使用输入图稿的词干作为输出名（如 `series_1.svg` → `series_1.svg` + `series_1.png`）。
+
+输出路径保留契约中的子目录（如 `figures/unified_A.svg`）。输入和输出目录不得相同。
+
+## 3. 样式配置
+
+支持的文件与字段：
+
+- 文件：`style.json`、`style.yaml` / `.yml`、`theme.*`、`style_config.json`、`style_rules.*`、`visual_rules.*` 等；
+- `case.json` 内嵌：`style`、`style_rules`、`style_config`、`theme`、`visual_style`、`palette`、`colors`、`color_scheme`、`typography`、`font`、`stroke` 等；
+- `output_contract` 中命名的 `style_config.json` / `unified_style.json` 等输出文件。
+
+常见键名兼容：
+
+- 颜色：`palette` / `colors` / `color_scheme`（列表或角色字典），以及 `primary`、`secondary`、`accent`、`background`、`text_color`、`node_fill`、`node_stroke`、`edge_color` 等；
+- 字体：`font_family` / `font` / `fontFamily` / `family`，`font_size` / `fontSize` / `base_font_size` / `label_size`，`title_size` / `titleFontSize`；
+- 线宽：`stroke_width` / `strokeWidth` / `line_width` / `lineWidth` / `node_width`，`edge_width` / `edgeWidth`；
+- 背景：`background` / `background_color` / `canvas_background`。
+
+若没有结构化样式文件，脚本会从参考图提取主要文字色、节点填充/描边、连线色、字体与线宽，并从 `task.md` 中的十六进制色值与字体描述补充。
+
+需要覆盖样式时，在 `/app/work/style_override.json` 写一个合法 JSON，例如：
+
+```json
+{
+  "palette": ["#1f4e79", "#dceefb", "#c55a11", "#1a1a1a", "#ffffff"],
+  "primary": "#1f4e79",
+  "node_fill": "#dceefb",
+  "node_stroke": "#1f4e79",
+  "accent": "#c55a11",
+  "text_color": "#1a1a1a",
+  "background": "#ffffff",
+  "edge_color": "#1f4e79",
+  "stroke_width": "2",
+  "edge_width": "3",
+  "font_family": "Arial",
+  "font_size": "16",
+  "title_size": "22"
+}
+```
+
+然后重跑：
+
+```bash
+python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
+  --case /input/case.json --style /app/work/style_override.json
+```
+
+## 4. 素材映射
+
+支持：
+
+- 键值映射：`{"mitochondrion": "assets/mito.svg", "nucleus": "assets/nucleus.svg"}`；
+- 记录列表：`[{"id": "mitochondrion", "file": "assets/mito.svg", "aliases": ["mito", "线粒体"], "series_scope": ["series_1.svg"], "count": 1, "required": true}]`；
+- 嵌套包装：`assets`、`icons`、`materials`、`mapping`、`mappings`、`asset_map`、`assets_map`、`asset_mapping`；
+- 内联 SVG：字段 `source_svg` / `inline_svg` / `svg_text`；
+- 位图素材：`.png` / `.jpg` / `.jpeg` / `.webp`，以内嵌 data URI 写入 SVG。
+
+匹配按素材 `id`、别名、文件名词干与图稿元素的 `id`、`class`、`data-name`、`data-asset`、`data-icon`、`data-node`、`data-label`、`aria-label`、`role`、`href` 词干、`inkscape:label` 等属性进行；外部 `<image>` / `<use>` 占位符会被替换为自包含图标。
+
+`series_scope` 可写图稿文件名、词干、图稿 `id` 或 1 起始序号；把已导出的 `reusable_assets_map.json` 用于新案例时，如果其中范围只指向旧图稿，脚本会自动泛化为当前系列可复用范围。
+
+需要调整素材映射时，写 `/app/work/assets_map_adjusted.json` 并重跑：
+
+```bash
+python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
+  --case /input/case.json --assets-map /app/work/assets_map_adjusted.json
+```
+
+## 5. 术语表
+
+支持：
+
+- CSV/TSV：列名兼容 `old/new`、`source/target`、`term/canonical`、`原词/规范术语` 等；无表头时第一列原词、第二列新词；
+- JSON：`{"旧词": "规范词"}` 或 `[{"old": "...", "new": "..."}]`；
+- `case.json` 中的 `terms`、`terminology`、`replacements` 等字段。
+
+仅替换整词（ASCII 词按词边界）且仅在明确给出的术语映射内替换；不会自动改写其他科学标签。需要额外术语表时：
+
+```bash
+python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
+  --case /input/case.json --terms /app/work/terms.csv
+```
+
+## 6. `output_contract` 与 `result.json`
+
+脚本从 `case.json.output_contract`、独立的 `output_contract.json` 或 `task.md` 中收集：
+
+- 必需文件：`required_files`、`files`、`outputs`、`deliverables`、`artifacts`、`expected_outputs` 等字段中的 `.svg` / `.png` / `.json` / `.csv` / `.yaml` 路径；
+- 必需字段：`required_fields`、`required_keys`、`required_result_keys`、`result_required_fields`、JSON Schema 的 `required` / `properties` 等；
+- 结果 Schema：`result_schema`、`result_json_schema`、`schema` 等。
+
+`result.json` 默认包含：
+
+- `case_id`（原样保留输入类型与值）；
+- `status`（`success` 或 `partial`）；
+- `figures`：每张源图与输出 SVG/PNG、渲染器、预览摘要、已用素材、标签、结构摘要与 SHA-256；
+- `files` / `outputs`：实际交付文件列表；
+- `unified_style`、`style_config`、`style_config_path`、`reusable_assets_map`、`asset_mapping`、`asset_map`；
+- `metrics`：色板重合度、字号/线宽方差、节点守恒率、标签守恒率、术语命中率；
+- `limitations` 与 `warnings`；
+- `output_contract`、`style_lock_prompt`、`resources`、`raster_inputs`、`file_manifest`；
+- `contract_fields_present` 与 `contract_files_present`。
+
+若契约字段名不在默认别名表中，脚本会按 JSON Schema 类型放入空占位并在 `limitations` 报告；此时应读取 `case.json`/`task.md` 的具体说明，把该字段补成真实内容后运行：
+
+```bash
+python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
+  --case /input/case.json
+```
+
+再执行审计，直到 `errors: []`。
+
+## 7. 新增/替换图稿复用
+
+首次运行后会生成：
+
+- `/app/output/unified_style.json`（或契约指定的样式配置名）；
+- `/app/output/reusable_assets_map.json`（含素材内联 SVG/data URI、别名、范围和校验和）。
+
+处理新增或替换图稿时，直接把这两个文件传给新案例：
+
+```bash
+python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output \
+  --case /input_new/case.json \
+  --style /app/output/unified_style.json \
+  --assets-map /app/output/reusable_assets_map.json
+```
+
+脚本会沿用同一调色板、字体、描边、图标定义与别名映射，不重新发明样式；若新案例另有显式样式约束，以新案例 `case.json`/`task.md` 为准。
+
+## 8. 限制
+
+- 确定性 SVG 路径只改变视觉属性与素材嵌入，不重绘科学对象；对位图只能保真复制/包装并记录限制，像素级风格统一需生图/图编模型。
+- 复杂 SVG 特性（滤镜、渐变网格、外部字体、脚本动画）可能被拒绝或不支持；脚本会报告限制，不伪造成功。
+- 本地缺少 `jsonschema` 时无法执行 JSON Schema 完整校验，但会检查必需字段和文件是否存在并写入警告。
