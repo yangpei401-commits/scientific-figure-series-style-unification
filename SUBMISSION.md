@@ -8,27 +8,26 @@
 
 ## 好作品
 
-本作品由入口 `SKILL.md`、两份参考文档与三个纯文本离线 Python 脚本构成，所有脚本只依赖标准库，并在可用时调用 Pillow、CairoSVG、SVG 光栅化 CLI 或 QtSvg：
+本作品由入口 `SKILL.md`、两份参考文档与五个纯文本 Python 脚本构成。确定性解析与审计只依赖标准库，并在环境可用时调用 Pillow、CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、svglib 或 Chromium：
 
 - **`SKILL.md`**：给出任务路由表、五条硬性红线（科学内容守恒、素材准确复用、系列风格统一、真实交付、诚实限制）与“读题锁定契约 → 只读勘察 → 统一与导出 → 独立审计 → 交付核对”的最短闭环。
-- **`references/input-output-contract.md`**：说明 `case.json`、`style.*`、`assets_map.*`、`terms.*`、`reference.svg` 与 `output_contract` 的常见字段别名、覆盖文件写法和新增/替换图稿的复用命令。
-- **`references/style-lock-and-imagegen-protocol.md`**：说明位图或明确要求生图/图编时的协议：先核查 `environment/resources.yaml` 的真实可用工具，再以五项风格锁不变量约束提示词，生成后重装元数据、审计并如实记录限制；没有模型接口时不伪造调用。
-- **`scripts/series_core.py`**：实现 SVG 安全解析（拒绝脚本/活动元素/外部 CSS）、CSS 级联与内联样式物化、调色板与字体/描边统一、SVG/PNG 素材自包含内嵌、PNG 校验、多后端渲染与近似几何回退。
-- **`scripts/series_case.py`**：实现宽容的案例解析：从 `case.json`、独立配置文件、参考图、任务说明中提取样式、素材、术语、图稿清单与 `output_contract`；支持素材键值映射/记录列表/内联 SVG/位图素材、多属性匹配（`id`、`class`、`data-name`、`data-asset`、`inkscape:label`、`href` 词干等）、范围与数量要求、嵌套输出路径与结果字段别名。
+- **`references/input-output-contract.md`**：说明 `case.json`、`style.*`、`assets_map.*`、`terms.*`、`reference.svg` 与 `output_contract` 的常见字段别名、覆盖文件写法、字段有效性和新增/替换图稿的复用命令。
+- **`references/style-lock-and-imagegen-protocol.md`**：说明位图或明确要求生图/图编时的协议：先核查 `environment/resources.yaml` 的真实可用工具，再以五项风格锁不变量约束提示词；环境提供工具时必须实际调用，生成后记录真实工具/模型、输出哈希与视觉复核，再重装元数据并审计；没有模型接口时不伪造调用。
+- **`scripts/series_core.py`**：实现 SVG 安全解析、CSS 选择器优先级/继承与内联样式物化、隐藏元素处理、调色板与字体/描边统一、SVG/PNG 素材自包含内嵌、PNG 校验、多后端真实渲染与最后降级的近似几何回退。
+- **`scripts/series_case.py`**：实现宽容的案例解析：从 `case.json`、独立配置文件、参考图、任务说明中提取样式、素材、术语、图稿清单与 `output_contract`；支持素材键值映射/记录列表/内联 SVG/位图素材、多属性匹配、范围与数量要求、嵌套输出路径与结果字段别名。
 - **`scripts/inspect_series.py`**：只读勘察图稿、样式差异、素材、术语、契约字段与运行环境资源，输出紧凑 JSON。
-- **`scripts/unify_svg_series.py`**：执行确定性统一：保留几何与箭头 marker，只替换填充/描边/字体/背景等视觉属性；嵌入指定素材；输出统一 SVG、PNG 预览、`unified_style.json`、`reusable_assets_map.json`、契约命名的样式/素材配置别名与 `result.json`。新增或替换图稿时可通过 `--style`、`--assets-map` 传入已确认配置实现零漂移复用。
-- **`scripts/render_and_audit_series.py`**：独立比较原始与成品，检查画布/节点数/连线数/布局方向、连线几何、术语规范化后的标签、外部引用、风格离群值、素材使用、PNG 有效性与契约文件/字段；生成原始/统一并排对照拼图；支持 `build-result` 在人工修订后用真实导出文件重装 `result.json`。
+- **`scripts/unify_svg_series.py`**：执行确定性统一并输出图稿、可复用配置与 `result.json`；新增或替换图稿时可传入已确认配置。内置常见 JSON Schema 规则校验，分别报告 `contract_fields_present`、`contract_fields_valid` 与 `contract_placeholder_fields`，占位字段强制 `partial`。
+- **`scripts/render_and_audit_series.py`**：独立比较原始与成品，检查画布/节点数/连线数/布局方向、连线几何、术语规范化后的标签、外部引用、风格离群值、素材使用、PNG 有效性与契约文件/字段；生成并排对照拼图。`build-result` 支持用 `--image-generation-record` 将真实图编调用与输出 SHA-256 绑定，缺失、篡改或含凭据字段的记录会被拒绝。
 
-主要判断规则是：可编辑 SVG 优先走确定性路径以最大化科学保真；只有位图或明确要求生图/图编时才走图像模型协议；任何自动解析的偏差都以结构化 `warnings`/`limitations` 暴露，硬错误以非零退出码阻止交付。
+主要判断规则是：可编辑 SVG 优先走确定性路径以最大化科学保真；位图或明确要求生图/图编时必须走真实工具调用与文件哈希记录；任何自动解析的偏差都以结构化 `warnings`/`limitations` 暴露，契约占位、必需生图未完成、空契约文件等硬错误以非零退出码阻止交付。
 
 ## 好效果
 
-本机用 5 个自建合成案例完成了端到端验证（均为自备样例，未接触平台隐藏评测案例）：
+本机用 11 个自建合成案例完成了端到端和对抗性验证（均为自备样例，未接触平台隐藏评测案例）。案例 A–E 覆盖多图 SVG 系列、内嵌配置与 Schema 契约、跨案例复用、位图输入和参考图推样式；案例 F–K 覆盖跨 `<tspan>` 术语与上下标、CSS 优先级/继承/隐藏元素、渐变/pattern/clipPath/内部 `<use>`/嵌套变换、素材范围与重复数量、未知契约字段、空契约文件和显式生图要求。
 
-1. **多图 SVG 系列统一**：2 张不同配色、字体、描边与方向（水平/垂直）的 SVG，带外部 SVG 图标、CSS 样式与术语表；统一下来色板重合度、节点守恒率、标签守恒率与术语命中率均为 1.0，审计 `errors: []`。
-2. **内嵌配置与 JSON Schema 契约**：`case.json` 内嵌嵌套 `colors`/`typography`/`stroke` 别名、键值素材映射、嵌套输出子目录与 `result_json_schema`；成功解析并写出全部契约文件，审计 `errors: []`。
-3. **新增图稿复用**：将案例 1 导出的 `unified_style.json` 与 `reusable_assets_map.json` 用于一张新图，成功复用同一 Arial 字体、`#dceefb` 节点填充与两个素材图标，审计 `errors: []`。
-4. **栅格输入**：对 PNG 输入生成保真 PNG 与自包含 SVG 包装，如实写入“未做像素级风格再生、需生图模型与视觉复核”的 `limitations`，审计报告无硬错误并标记人工复核。
-5. **仅参考图推样式**：无独立 `style.json` 时从 `reference.svg` 推断字体、节点填充/描边与连线色，并成功统一，审计 `errors: []`。
+- A、B、C、E、F、G、H 的统一与审计均通过，结构指标中色板重合度、节点守恒率、标签守恒率和术语命中率在适用案例均为 1.0。测试中发现并修复了后代 CSS 选择器分词缺陷，修复后无未支持选择器警告。
+- 使用官方 resvg 0.51.0 对 A–C、E–K 的 SVG 进行了真实光栅化，不再依赖近似几何回退；已逐张目视检查 A、D、F、G 及 A 的原始/统一并排拼图，文字、上下标、节点、箭头、图标和变换均正常。
+- 位图案例 D 先验证“原样复制且未调用图编”会得到 `partial` 且审计失败；再用明确标注为合成测试的外部编辑、真实文件哈希和人工视觉复核记录完成 `build-result`，审计通过。该测试验证的是记录与审计机制，不冒充生图模型调用。
+- 契约案例 I 的未知数值/字符串字段会被标记为占位、字段无效和 `partial`，并由内置 Schema 校验发现最小值/最小长度错误；案例 J 的空必需文件、案例 K 的必需生图未完成均被审计拒绝。
 
-诚实限制：本机测试环境没有安装 CairoSVG、rsvg-convert、resvg、Inkscape、QtSvg 或 svglib，因此本地 PNG 预览走的是脚本内置的近似几何回退（会报告 warning），仅验证了文件生成、结构与契约闭合；在具备真实光栅化器的运行环境中脚本会优先使用真实渲染后端。本机也未实际调用图像生成/图编模型，未验证位图内部的 OCR 级标签保真；Wenyon 上的平台测试数据集需要额外登录，未能下载查看，因此不报告任何隐藏案例得分或基准分数。
+诚实限制：本机没有实际调用图像生成/图编模型，未验证真实模型输出的 OCR 级标签保真；Edge 无头渲染受本机浏览器沙箱限制，真实渲染验证使用的是 resvg。内置 Schema 校验覆盖常见规则，不声称替代完整 JSON Schema 实现。Wenyon 上的平台测试数据集需要额外登录，未能下载查看，因此不报告任何隐藏案例得分或基准分数。
