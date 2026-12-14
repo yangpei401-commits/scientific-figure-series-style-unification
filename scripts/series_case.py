@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 
 from series_core import (
-    DEFS, SHAPES, TEXT, URL_RE, XLINK_HREF, build_term_replacer, cascade, check_links,
+    DEFS, SHAPES, TEXT, URL_RE, XLINK_HREF, browser_renderers, build_term_replacer, cascade, check_links,
     element_role, is_background, is_color, is_edge, is_visible_row, key, local, load_terms,
     natural_key, normalize_color, normalize_style, number, parse_svg, read_json, safe_stem,
     sha256_bytes, sha256_file, svg_box, svg_info, inside, image_data_uri, write_json,
@@ -1016,11 +1016,13 @@ def inspect_resources(base, case, task_text):
         except Exception:
             pass
     binaries = [name for name in ("rsvg-convert", "resvg", "inkscape", "magick", "convert") if shutil.which(name)]
+    browsers = [name for name, _ in browser_renderers()]
     return {
         "resources_yaml": str(env_path) if env_path else None,
         "image_generation_hints": tools,
         "python_modules": modules,
         "raster_binaries": binaries,
+        "browser_renderers": browsers,
         "note": "Availability is reported from local inspection only; never invent an image-model call.",
     }
 
