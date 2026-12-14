@@ -338,9 +338,13 @@ def selector_parts(selector):
     parts = [p for p in re.split(r"(\s*>\s*|\s+)", selector.strip()) if p]
     tokens, combinators = [], []
     for part in parts:
-        if part.strip() == ">":
+        if not part.strip():
+            # Whitespace between compounds is the descendant combinator.
+            if tokens and len(combinators) == len(tokens) - 1:
+                combinators.append(" ")
+        elif part.strip() == ">":
             combinators.append(">")
-        elif part.strip():
+        else:
             parsed = parse_simple_selector(part)
             if parsed is None:
                 return None
@@ -399,9 +403,8 @@ def stylesheet_rules(root, warnings=None):
                     if warnings is not None:
                         warnings.append("Skipped unsupported CSS selector: " + selector)
                     continue
-                specificity = parts[0][-1][1] if parts[0] else (0, 0, 0)
-                # Use the most specific compound as a conservative rule weight.
-                weight = max((p[1] for p in parts[0]), default=(0, 0, 0))
+                # CSS specificity is the sum across all compounds in a complex selector.
+                weight = tuple(sum(compound[1][i] for compound in parts[0]) for i in range(3))
                 rules.append((weight, counter, parts, props))
                 counter += 1
         remainder = re.sub(r"[^{}]+\{[^{}]*\}", "", css).strip()
@@ -438,6 +441,10 @@ def cascade(root, warnings=None):
             if effective.get(prop, "").strip().lower() == "currentcolor":
                 effective[prop] = effective.get("color", "black")
         yield element, ancestors, own, effective
+        if (str(effective.get("display", "inline")).lower() == "none" or
+                str(effective.get("visibility", "visible")).lower() in {"hidden", "collapse"} or
+                number(effective.get("opacity"), 1.0) <= 0):
+            return
         child_inherited = {k: effective.get(k, DEFAULTS.get(k, "initial")) for k in INHERITED if k in effective}
         for child in element:
             yield from walk(child, ancestors + [element], child_inherited)
@@ -1276,6 +1283,77 @@ def _svglib_render(svg_path, png_path):
         return False, type(exc).__name__ + ": " + str(exc)
 
 
+def browser_renderers():
+    """Return available Chromium-family executables without machine-specific session paths."""
+    candidates = []
+    override = os.environ.get("SERIES_BROWSER")
+    if override:
+        candidates.append(("custom-browser", override))
+    for name, binary in (("msedge", "msedge"), ("chromium", "chromium"),
+                         ("chrome", "google-chrome"), ("chrome", "chrome")):
+        exe = shutil.which(binary)
+        if exe:
+            candidates.append((name, exe))
+    if os.name == "nt":
+        roots = [os.environ.get("PROGRAMFILES(X86)"), os.environ.get("PROGRAMFILES"),
+                 os.environ.get("LOCALAPPDATA")]
+        program_files = os.environ.get("PROGRAMFILES")
+        if program_files:
+            roots.insert(0, str(Path(program_files).parent / "Program Files (x86)"))
+        for root in filter(None, roots):
+            for name, relative in (
+                    ("msedge", r"Microsoft\Edge\Application\msedge.exe"),
+                    ("chrome", r"Google\Chrome\Application\chrome.exe"),
+                    ("chromium", r"Chromium\Application\chrome.exe")):
+                exe = Path(root) / relative
+                if exe.is_file():
+                    candidates.append((name, str(exe)))
+    unique = []
+    seen = set()
+    for name, exe in candidates:
+        resolved = str(Path(exe).resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append((name, resolved))
+    return unique
+
+
+def _browser_render(svg_path, png_path, executable):
+    root = parse_svg(Path(svg_path).read_bytes())
+    _, _, width, height = svg_box(root)
+    if width <= 0 or height <= 0:
+        return False, "invalid SVG canvas"
+    scale = min(4096 / width, 4096 / height, 1400 / height)
+    pixel_width = max(1, round(width * scale))
+    pixel_height = max(1, round(height * scale))
+    with tempfile.TemporaryDirectory(prefix="series-browser-") as tmp:
+        tmp = Path(tmp)
+        profile = tmp / "profile"
+        profile.mkdir()
+        html_path = tmp / "preview.html"
+        svg_text = ET.tostring(root, encoding="unicode")
+        html_path.write_text(
+            "<!doctype html><html><head><meta charset='utf-8'><style>"
+            "html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#fff}"
+            "svg{display:block;width:100vw!important;height:100vh!important}"
+            "</style></head><body>" + svg_text + "</body></html>", encoding="utf-8")
+        command = [
+            executable, "--headless=new", "--disable-gpu", "--disable-extensions",
+            "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
+            "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--force-device-scale-factor=1",
+            "--allow-file-access-from-files", "--user-data-dir=" + str(profile),
+            f"--window-size={pixel_width},{pixel_height}", "--screenshot=" + str(png_path),
+            html_path.resolve().as_uri(),
+        ]
+        ok, message = _run_renderer(command, timeout=90)
+        if not ok or not Path(png_path).is_file():
+            return False, message or "browser produced no screenshot"
+    info = png_info(png_path)
+    if (info.get("width"), info.get("height")) != (pixel_width, pixel_height):
+        return False, f"browser screenshot dimensions {info.get('width')}x{info.get('height')} != {pixel_width}x{pixel_height}"
+    return True, ""
+
+
 def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
     """Render an SVG to PNG using an isolated, validated backend. Returns (engine, info, notes)."""
     svg_path, png_path = Path(svg_path), Path(png_path)
@@ -1284,7 +1362,8 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
     candidates = []
 
     def try_backend(name, action):
-        temp = png_path.with_name(png_path.stem + f".{name}.tmp.png")
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+        temp = png_path.with_name(png_path.stem + f".{safe_name}.tmp.png")
         try:
             ok, message = action(temp)
             if not ok or not temp.is_file():
@@ -1327,7 +1406,12 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
         if exe:
             candidates.append(("convert", lambda out, exe=exe: _run_renderer([exe, str(svg_path), str(out)], timeout=90)))
 
-    # 3) Qt bindings.
+    # 3) Chromium-family browsers render the complete SVG, including text and markers.
+    for browser_name, executable in browser_renderers():
+        candidates.append((browser_name + "/headless",
+                           lambda out, executable=executable: _browser_render(svg_path, out, executable)))
+
+    # 4) Qt bindings.
     for module_name, code in (("PyQt5", _qt_python_code()), ("PySide6", _pyside_python_code())):
         if shutil.which(sys.executable):
             try:
@@ -1338,7 +1422,7 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
             except Exception:
                 pass
 
-    # 4) svglib/reportlab pure-Python fallback.
+    # 5) svglib/reportlab pure-Python fallback.
     try:
         import importlib.util
         if importlib.util.find_spec("svglib") and importlib.util.find_spec("reportlab"):
