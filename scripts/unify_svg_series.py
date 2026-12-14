@@ -190,8 +190,99 @@ def schema_property_type(schema, field):
     return None
 
 
+def _schema_type_matches(value, expected):
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def validate_schema_subset(value, schema, path="$"):
+    """Dependency-free validation for common result-contract JSON Schema rules."""
+    if not isinstance(schema, dict):
+        return []
+    errors = []
+    if schema.get("allOf"):
+        for part in schema["allOf"]:
+            errors.extend(validate_schema_subset(value, part, path))
+    for combinator in ("anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list) and branches:
+            matches = sum(not validate_schema_subset(value, branch, path) for branch in branches)
+            if (combinator == "anyOf" and matches == 0) or (combinator == "oneOf" and matches != 1):
+                errors.append(f"{path}: does not satisfy {combinator}")
+    expected = schema.get("type")
+    if expected:
+        allowed = expected if isinstance(expected, list) else [expected]
+        if not any(_schema_type_matches(value, typ) for typ in allowed):
+            return errors + [f"{path}: expected type {expected}, got {type(value).__name__}"]
+    if "const" in schema and value != schema["const"]:
+        errors.append(f"{path}: does not equal const")
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: not in enum")
+    if isinstance(value, dict):
+        for name in schema.get("required", []):
+            if name not in value:
+                errors.append(f"{path}: missing required property {name}")
+        properties = schema.get("properties", {})
+        if isinstance(properties, dict):
+            for name, child in properties.items():
+                if name in value:
+                    errors.extend(validate_schema_subset(value[name], child, f"{path}.{name}"))
+        if schema.get("additionalProperties") is False and isinstance(properties, dict):
+            extras = sorted(set(value) - set(properties))
+            if extras:
+                errors.append(f"{path}: additional properties not allowed: {', '.join(extras)}")
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            errors.append(f"{path}: expected at least {schema['minItems']} items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{path}: expected at most {schema['maxItems']} items")
+        if isinstance(schema.get("items"), dict):
+            for index, item in enumerate(value):
+                errors.extend(validate_schema_subset(item, schema["items"], f"{path}[{index}]"))
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            errors.append(f"{path}: shorter than minLength {schema['minLength']}")
+        if schema.get("pattern"):
+            try:
+                if not re.search(schema["pattern"], value):
+                    errors.append(f"{path}: does not match pattern")
+            except re.error:
+                errors.append(f"{path}: invalid schema pattern")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append(f"{path}: below minimum {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errors.append(f"{path}: above maximum {schema['maximum']}")
+    return errors
+
+
+def schema_field_errors(result, schemas, field):
+    errors = []
+    for schema in schemas:
+        if not isinstance(schema, dict):
+            continue
+        properties = schema.get("properties", {})
+        if isinstance(properties, dict) and isinstance(properties.get(field), dict) and field in result:
+            errors.extend(validate_schema_subset(result[field], properties[field], "$." + field))
+    return errors
+
+
 def apply_contract_fields(result, ctx, out):
     missing_notes = []
+    placeholders = []
     schemas = ctx.get("result_schemas", [])
     for field in ctx.get("required_fields", []):
         if field in result and result[field] is not None:
@@ -218,8 +309,9 @@ def apply_contract_fields(result, ctx, out):
             result[field] = ""
         else:
             result[field] = None
+        placeholders.append(field)
         missing_notes.append(f"Contract field '{field}' was not derivable; placeholder of type {schema_type or 'null'} inserted.")
-    return missing_notes
+    return missing_notes, placeholders
 
 
 def validate_result_schema(result, schemas):
@@ -229,16 +321,21 @@ def validate_result_schema(result, schemas):
     try:
         import jsonschema  # type: ignore
     except ImportError:
-        notes.append("jsonschema unavailable; result schema not locally validated")
-        return notes
+        jsonschema = None
     for schema in schemas:
-        try:
-            validator = jsonschema.validators.validator_for(schema)(schema)
-            for error in validator.iter_errors(result):
-                notes.append("Schema: " + error.message)
-        except Exception as exc:
-            notes.append("Schema validation error: " + type(exc).__name__ + ": " + str(exc))
-    return notes
+        if jsonschema is None:
+            for message in validate_schema_subset(result, schema):
+                notes.append("Schema: " + message)
+        else:
+            try:
+                validator = jsonschema.validators.validator_for(schema)(schema)
+                for error in validator.iter_errors(result):
+                    notes.append("Schema: " + error.message)
+            except Exception as exc:
+                notes.append("Schema validation error: " + type(exc).__name__ + ": " + str(exc))
+    if jsonschema is None:
+        notes.append("jsonschema unavailable; built-in required/type checks used")
+    return list(dict.fromkeys(notes))
 
 
 def output_file_manifest(out, files):
@@ -250,7 +347,50 @@ def output_file_manifest(out, files):
     return manifest
 
 
-def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, style, assets_record, config_names, metrics, blocking_issues=None):
+def image_generation_summary(ctx, figure_meta, record=None):
+    def requested(value):
+        if isinstance(value, dict):
+            for name, child in value.items():
+                normalized = re.sub(r"[\W_]+", "", str(name).casefold())
+                if normalized in {"requireimagegeneration", "imagegenerationrequired", "mustuseimagemodel",
+                                  "requireimageedit", "forceimagemodel"}:
+                    if child is True or str(child).strip().lower() in {"1", "true", "yes", "required"}:
+                        return True
+                if requested(child):
+                    return True
+        elif isinstance(value, list):
+            return any(requested(item) for item in value)
+        return False
+
+    raster_sources = {str(item.get("source")) for item in figure_meta if item.get("kind") == "raster"}
+    explicit = requested(ctx.get("case", {}))
+    required_sources = ({str(item.get("source")) for item in figure_meta} if explicit else raster_sources)
+    required = bool(required_sources)
+    calls = list((record or {}).get("calls", [])) if isinstance(record, dict) else []
+    completed_sources = {str(call.get("source")) for call in calls if call.get("status") == "completed"}
+    if not required:
+        status = "not_required"
+    elif required_sources <= completed_sources:
+        status = "completed"
+    elif completed_sources:
+        status = "partially_completed"
+    elif ctx.get("resources", {}).get("image_generation_hints"):
+        status = "ready_for_model"
+    else:
+        status = "required_unavailable"
+    return {
+        "required": required,
+        "status": status,
+        "available_hints": ctx.get("resources", {}).get("image_generation_hints", []),
+        "tool": (record or {}).get("tool") if isinstance(record, dict) else None,
+        "model": (record or {}).get("model") if isinstance(record, dict) else None,
+        "calls": calls,
+        "note": "Only file-backed calls supplied through --image-generation-record are counted as completed.",
+    }
+
+
+def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, style, assets_record, config_names, metrics,
+                 blocking_issues=None, image_generation_record=None):
     out = Path(out)
     blocking_issues = list(issues) if blocking_issues is None else list(blocking_issues)
     files = []
@@ -283,6 +423,7 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
         "status": "success" if not blocking_issues else "partial",
         "summary": ("Unified {n} figure(s); preserved scientific labels/topology; exported reusable style and asset map."
                     .format(n=len(figures_payload))),
+        "image_generation": image_generation_summary(ctx, figure_meta, image_generation_record),
         "figures": figures_payload,
         "image_files": image_files,
         "files": files,
@@ -308,17 +449,29 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
         "figures_meta": figure_meta,
         "file_manifest": output_file_manifest(out, files),
     }
-    notes = apply_contract_fields(result, ctx, out)
+    generation = result["image_generation"]
+    if generation["required"] and generation["status"] != "completed":
+        note = "Image generation/edit required but not completed for every required figure; recorded status: " + generation["status"]
+        result["limitations"] = list(dict.fromkeys(result["limitations"] + [note]))
+        result["warnings"] = result["limitations"]
+        result["status"] = "partial"
+    notes, placeholders = apply_contract_fields(result, ctx, out)
     if notes:
         result["limitations"] = list(dict.fromkeys(result["limitations"] + notes))
         result["warnings"] = result["limitations"]
+    result["contract_placeholder_fields"] = placeholders
     schema_notes = validate_result_schema(result, ctx.get("result_schemas", []))
     if schema_notes:
         result["limitations"] = list(dict.fromkeys(result["limitations"] + schema_notes))
         result["warnings"] = result["limitations"]
-        if any(note.startswith("Schema:") for note in schema_notes):
-            result["status"] = "partial"
+    if placeholders or any(note.startswith("Schema:") for note in schema_notes):
+        result["status"] = "partial"
     result["contract_fields_present"] = {field: field in result for field in ctx.get("required_fields", [])}
+    result["contract_fields_valid"] = {
+        field: (field in result and field not in placeholders and
+                not schema_field_errors(result, ctx.get("result_schemas", []), field))
+        for field in ctx.get("required_fields", [])
+    }
     result["contract_files_present"] = {
         rel: (rel.replace("\\", "/").casefold() == "result.json" or inside(out, rel).is_file())
         for rel in ctx.get("required_files", [])
