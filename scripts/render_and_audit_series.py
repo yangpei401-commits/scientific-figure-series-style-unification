@@ -4,7 +4,8 @@
 Usage:
   python3 render_and_audit_series.py /input /app/output --case /input/case.json \
       --comparison-sheet-out /app/work/series_comparison_sheet.png
-  python3 render_and_audit_series.py build-result /input /app/output --case /input/case.json
+  python3 render_and_audit_series.py build-result /input /app/output --case /input/case.json \
+      --image-generation-record /app/work/image_generation_record.json
 
 Exit code is non-zero only when hard errors are present. Non-fatal limitations
 and warnings are reported while returning 0.
@@ -96,7 +97,68 @@ def output_files_from_result(result):
     return files
 
 
-def build_result_from_disk(ctx, out):
+def load_image_generation_record(path, out):
+    """Validate a credential-free record of actual external image-edit calls."""
+    if not path:
+        return None
+    raw = read_json(Path(path))
+    if not isinstance(raw, dict) or not isinstance(raw.get("calls"), list):
+        raise ValueError("Image-generation record must be an object with a calls array")
+    out = Path(out).resolve()
+    record = {"tool": raw.get("tool"), "model": raw.get("model"), "calls": []}
+    for index, item in enumerate(raw["calls"]):
+        if not isinstance(item, dict):
+            raise ValueError(f"Image-generation call {index} is not an object")
+        for name in item:
+            if any(word in str(name).casefold() for word in ("token", "secret", "password", "credential", "api_key", "apikey")):
+                raise ValueError("Credential-like fields are forbidden in image-generation records")
+        source, output = item.get("source"), item.get("output")
+        status = item.get("status", "completed")
+        if not isinstance(source, str) or not isinstance(output, str) or status not in {"completed", "failed"}:
+            raise ValueError(f"Image-generation call {index} requires source, output and valid status")
+        output_path = inside(out, output)
+        if status == "completed":
+            if not item.get("tool") and not record.get("tool"):
+                raise ValueError(f"Completed image-generation call {index} lacks a tool name")
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                raise ValueError(f"Image-generation output missing or empty: {output}")
+        actual_sha = sha256_file(output_path) if output_path.is_file() else None
+        if item.get("sha256") and item["sha256"] != actual_sha:
+            raise ValueError(f"Image-generation output digest mismatch: {output}")
+        call = {"source": source, "output": output.replace("\\", "/"), "status": status,
+                "tool": item.get("tool") or record.get("tool"), "model": item.get("model") or record.get("model"),
+                "sha256": actual_sha}
+        if isinstance(item.get("visual_review"), dict):
+            call["visual_review"] = {str(k): bool(v) for k, v in item["visual_review"].items()}
+        record["calls"].append(call)
+    return record
+
+
+def generation_call(record, source, output):
+    if not record or not output:
+        return None
+    normalized = str(output).replace("\\", "/")
+    return next((call for call in record.get("calls", [])
+                 if call.get("source") == source and call.get("output") == normalized and call.get("status") == "completed"), None)
+
+
+def annotate_generation(payload, source_name, record, out, issues):
+    call = (generation_call(record, source_name, payload.get("png")) or
+            generation_call(record, source_name, payload.get("svg")))
+    if call:
+        payload["renderer"] = "image-generation:" + str(call.get("tool") or "external")
+        payload["image_generation"] = call
+        if not call.get("visual_review"):
+            issues.append(f"{source_name}: image-generated output still requires visual scientific-content review")
+    elif payload.get("kind") == "raster" and payload.get("preview"):
+        source_path = Path(payload["source_path"])
+        if source_path.is_file() and payload["preview"].get("sha256") != sha256_file(source_path):
+            payload["renderer"] = "external-raster-edit-unverified"
+            issues.append(f"{source_name}: raster differs from source but has no image-generation record")
+    return payload
+
+
+def build_result_from_disk(ctx, out, image_generation_record=None):
     out = Path(out).resolve()
     style = ctx["style"]
     assets_record = jsonable_assets(ctx["assets"])
@@ -130,7 +192,7 @@ def build_result_from_disk(ctx, out):
                 issues.append("Missing PNG preview: " + png_rel)
             assets_used = [e.get("data-series-icon") for e in root.iter() if e.get("data-series-icon")]
             payload = {
-                "id": fig.get("id"), "source": fig_name, "source_path": str(source),
+                "id": fig.get("id"), "source": fig_name, "source_path": str(source), "kind": "svg",
                 "svg": svg_rel, "output_svg": svg_rel,
                 "png": png_rel if preview else None, "output_png": png_rel if preview else None,
                 "renderer": None, "preview": preview, "assets": assets_used,
@@ -138,7 +200,7 @@ def build_result_from_disk(ctx, out):
                 "sha256": {"svg": sha256_file(svg_path),
                            "png": sha256_file(png_path) if preview else None},
             }
-            figures_payload.append(payload)
+            figures_payload.append(annotate_generation(payload, fig_name, image_generation_record, out, issues))
             figure_meta.append({"source": fig_name, "kind": "svg", "svg": svg_rel,
                                 "png": png_rel if preview else None, "assets": assets_used})
         else:
@@ -148,7 +210,7 @@ def build_result_from_disk(ctx, out):
             if not preview:
                 issues.append("Missing output raster figure: " + png_rel)
             raster_inputs[fig_name] = preview or {}
-            payload = {"id": fig.get("id"), "source": fig_name, "source_path": str(source),
+            payload = {"id": fig.get("id"), "source": fig_name, "source_path": str(source), "kind": "raster",
                        "png": png_rel if preview else None, "output_png": png_rel if preview else None,
                        "renderer": "raster-copy" if preview else None, "preview": preview,
                        "assets": [], "labels": [], "summary": {"kind": "raster", **(preview or {})},
@@ -157,13 +219,14 @@ def build_result_from_disk(ctx, out):
                 payload["svg"] = entry["svg"]
                 payload["output_svg"] = entry["svg"]
                 payload["sha256"]["svg"] = sha256_file(inside(out, entry["svg"]))
-            figures_payload.append(payload)
+            figures_payload.append(annotate_generation(payload, fig_name, image_generation_record, out, issues))
             figure_meta.append({"source": fig_name, "kind": "raster", **{k: payload.get(k) for k in ("svg", "png")}})
             before_infos.append(None)
             after_infos.append(None)
     metrics = compute_metrics(before_infos, after_infos, ctx["terms"])
     result = build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs,
-                          style, assets_record, config_names, metrics)
+                          style, assets_record, config_names, metrics,
+                          image_generation_record=image_generation_record)
     write_json(out / "result.json", result)
     return result
 
@@ -192,9 +255,17 @@ def contract_errors(ctx, result, out):
         elif path.suffix.lower() == ".json":
             if read_json(path) is None:
                 errors.append("Required JSON invalid: " + rel)
+    placeholders = set(result.get("contract_placeholder_fields", [])) if isinstance(result, dict) else set()
+    valid_fields = result.get("contract_fields_valid", {}) if isinstance(result, dict) else {}
     for field in ctx.get("required_fields", []):
         if field not in result:
             errors.append("Required result field missing: " + field)
+        elif field in placeholders:
+            errors.append("Required result field contains an unresolved placeholder: " + field)
+        elif isinstance(valid_fields, dict) and valid_fields.get(field) is False:
+            errors.append("Required result field failed schema/type validation: " + field)
+    if result.get("status") == "success" and placeholders:
+        errors.append("result.json reports success despite unresolved contract placeholders")
     return errors
 
 
@@ -303,6 +374,18 @@ def audit(ctx, out):
     if result and "output_contract" not in result:
         errors.append("result.json missing output_contract")
     errors.extend(contract_errors(ctx, result, out))
+    generation = result.get("image_generation", {}) if isinstance(result, dict) else {}
+    if generation.get("required") and generation.get("status") != "completed":
+        errors.append("Required image generation/edit is incomplete: " + str(generation.get("status")))
+    for call in generation.get("calls", []) if isinstance(generation.get("calls"), list) else []:
+        if isinstance(call, dict) and call.get("status") == "completed":
+            output_rel = call.get("output")
+            try:
+                output_path = inside(out, output_rel)
+                if not output_path.is_file() or sha256_file(output_path) != call.get("sha256"):
+                    errors.append("Image-generation output missing or digest changed: " + str(output_rel))
+            except Exception as exc:
+                errors.append("Invalid image-generation output reference: " + str(exc))
     # Evaluate each figure.
     style = ctx["style"]
     assets = ctx["assets"]
@@ -388,7 +471,17 @@ def audit(ctx, out):
                         errors.append(f"{fig_name}: blank output raster")
                     if (original_info.get("width"), original_info.get("height")) != (output_info.get("width"), output_info.get("height")):
                         errors.append(f"{fig_name}: raster dimensions changed")
-                    warnings.append(f"{fig_name}: raster output requires visual verification; pixel-level style regeneration not performed")
+                    call = generation_call(generation, fig_name, png_rel)
+                    unchanged = original_info.get("sha256") == output_info.get("sha256")
+                    if unchanged:
+                        if call:
+                            errors.append(f"{fig_name}: completed image-generation call did not change the raster")
+                        else:
+                            warnings.append(f"{fig_name}: raster output is unchanged; pixel-level style regeneration not performed")
+                    elif not call:
+                        warnings.append(f"{fig_name}: externally modified raster has no image-generation record; visual verification required")
+                    elif not call.get("visual_review"):
+                        warnings.append(f"{fig_name}: image-generated raster requires visual scientific-content verification")
                 if entry.get("svg"):
                     svg_path = inside(out, entry["svg"])
                     if not svg_path.is_file():
@@ -443,6 +536,8 @@ def audit(ctx, out):
         "figures": figures_report,
         "metrics": recomputed,
         "contract_fields_present": {f: f in result for f in ctx.get("required_fields", [])},
+        "contract_fields_valid": result.get("contract_fields_valid", {}),
+        "contract_placeholder_fields": result.get("contract_placeholder_fields", []),
         "contract_files_present": {rel: inside(out, rel).is_file() for rel in ctx.get("required_files", [])},
     }
 
@@ -462,6 +557,7 @@ def main(argv=None):
     parser.add_argument("--assets-map", "--assets", dest="assets")
     parser.add_argument("--terms", dest="terms_file")
     parser.add_argument("--comparison-sheet-out", nargs="?", const="series_comparison_sheet.png")
+    parser.add_argument("--image-generation-record", help="JSON record of actual external image-generation/edit calls")
     parser.add_argument("--preview-pngs", nargs="+")
     args = parser.parse_args(argv)
     base = args.base or args.directory or ("/input" if Path("/input/case.json").is_file() else "/app/input")
@@ -477,7 +573,8 @@ def main(argv=None):
             terms_arg=args.terms_file,
         )
         if mode == "build-result":
-            build_result_from_disk(ctx, output)
+            generation_record = load_image_generation_record(args.image_generation_record, output)
+            build_result_from_disk(ctx, output, generation_record)
         extra_warnings = []
         sheet_path = None
         if args.comparison_sheet_out:
