@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Unify a series of scientific SVG figures and export reusable style/assets configs.
+
+Usage:
+  python3 unify_svg_series.py /input /app/output --case /input/case.json
+  python3 unify_svg_series.py /input_new /app/output --style /app/output/unified_style.json \
+      --assets-map /app/output/reusable_assets_map.json --case /input_new/case.json
+
+Outputs: unified SVG/PNG figures, unified_style.json, reusable_assets_map.json,
+optional contract-named config aliases, and result.json.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+from series_case import collect_required_fields, collect_required_files, load_context, read_yaml_like
+from series_core import (
+    build_term_replacer, check_links, inside, normalize_style, number, parse_svg, png_info,
+    raster_wrapper_svg, read_json, render_png, sha256_file, style_lock_prompt, svg_info,
+    svg_tag, transform_svg, write_json,
+)
+from series_core import build_term_replacer as _build_term_replacer
+
+
+def jsonable_assets(assets):
+    records = []
+    for asset in assets:
+        record = {
+            "id": asset["id"],
+            "file": asset.get("file", ""),
+            "kind": asset.get("kind", "svg"),
+            "aliases": asset.get("aliases", []),
+            "required": asset.get("required", True),
+            "reusable": True,
+            "series_scope": asset.get("series_scope", []),
+            "count": asset.get("count"),
+            "sha256": asset.get("sha256", ""),
+        }
+        if asset.get("source_file"):
+            record["source_file"] = asset["source_file"]
+        if asset.get("source_svg"):
+            record["source_svg"] = asset["source_svg"]
+        if asset.get("data_uri"):
+            record["data_uri"] = asset["data_uri"]
+        records.append(record)
+    return {"version": 1, "assets": records}
+
+
+def normalized_labels(labels, replacer):
+    out = []
+    for label in labels or []:
+        try:
+            out.append(replacer(label))
+        except Exception:
+            out.append(label)
+    return out
+
+
+def compute_metrics(before_items, after_items, terms):
+    from itertools import combinations
+    from statistics import fmean, pvariance
+    replacer = build_term_replacer(terms or {})
+    palettes, sizes, widths = [], [], []
+    kept = objects = term_hits = term_total = label_total = label_kept = 0
+    for before, after in zip(before_items, after_items):
+        if not before or not after:
+            continue
+        palettes.append({c.lower() for c in after.get("colors", [])})
+        for field, bucket in (("font_sizes", sizes), ("stroke_widths", widths)):
+            values = [number(v) for v in after.get(field, []) if number(v) > 0]
+            if values:
+                bucket.append(fmean(values))
+        before_nodes = before.get("node_count", 0)
+        after_nodes = after.get("node_count", 0)
+        kept += min(before_nodes, after_nodes)
+        objects += max(before_nodes, after_nodes)
+        before_labels = before.get("labels", [])
+        after_labels = after.get("labels", [])
+        label_total += len(before_labels)
+        for i, label in enumerate(before_labels):
+            normalized = replacer(label)
+            if i < len(after_labels) and normalized == after_labels[i]:
+                label_kept += 1
+            if terms:
+                matches = list(replacer.pattern.finditer(label))
+                term_total += len(matches)
+                if i < len(after_labels) and normalized == after_labels[i]:
+                    term_hits += len(matches)
+    overlaps = [len(a & b) / len(a | b) if a | b else 1.0 for a, b in combinations(palettes, 2)]
+    return {
+        "palette_overlap_ratio": fmean(overlaps) if overlaps else (1.0 if palettes else None),
+        "font_size_variance": pvariance(sizes) if len(sizes) > 1 else (0.0 if sizes else None),
+        "stroke_width_variance": pvariance(widths) if len(widths) > 1 else (0.0 if widths else None),
+        "node_conservation_ratio": kept / objects if objects else (1.0 if palettes else None),
+        "label_conservation_ratio": label_kept / label_total if label_total else (1.0 if palettes else None),
+        "terms_hit_rate": term_hits / term_total if term_total else (1.0 if palettes else None),
+        "terms_hits": term_hits,
+        "terms_total": term_total,
+    }
+
+
+def contract_config_names(required_files):
+    names = {"style": [], "assets": [], "terms": []}
+    for rel in required_files:
+        low = rel.lower()
+        if not low.endswith((".json", ".yaml", ".yml")):
+            continue
+        stem = Path(rel).stem.lower()
+        if "style" in stem or "theme" in stem or "palette" in stem:
+            names["style"].append(rel)
+        elif "asset" in stem or "icon" in stem or "mapping" in stem or "material" in stem:
+            names["assets"].append(rel)
+        elif "term" in stem or "glossary" in stem:
+            names["terms"].append(rel)
+    return names
+
+
+def write_configs(ctx, out, style, assets_record, required_files):
+    out = Path(out)
+    write_json(out / "unified_style.json", style)
+    write_json(out / "reusable_assets_map.json", assets_record)
+    contract_names = contract_config_names(required_files)
+    written = {"style": "unified_style.json", "assets": "reusable_assets_map.json"}
+    for rel in contract_names["style"]:
+        if Path(rel).name != "unified_style.json":
+            write_json(inside(out, rel), style)
+            written["style"] = rel
+    for rel in contract_names["assets"]:
+        if Path(rel).name != "reusable_assets_map.json":
+            write_json(inside(out, rel), assets_record)
+            written["assets"] = rel
+    if contract_names["terms"]:
+        write_json(inside(out, contract_names["terms"][0]), ctx.get("terms", {}))
+    return written
+
+
+def field_alias_value(field, result, out):
+    norm = re.sub(r"[\W_]+", "", field.casefold())
+    if norm in {"caseid", "case", "id"}:
+        return result.get("case_id")
+    if norm in {"status", "outcome"}:
+        return result.get("status")
+    if norm in {"unifiedstyle", "styleconfig", "styleconfigpath", "stylepath", "stylefile", "style"}:
+        return result.get("style_config")
+    if norm in {"reusableassetsmap", "assetmapping", "assetmap", "assetsmap", "assetsconfig", "assetsconfigpath"}:
+        return result.get("asset_mapping")
+    if norm in {"files", "outputs", "outputfiles", "deliverables", "artifacts", "requiredfiles", "filelist"}:
+        return result.get("files")
+    if norm in {"figures", "images", "panels", "unifiedfigures"}:
+        return result.get("figures")
+    if norm in {"figurefiles", "imagefiles", "outputimages"}:
+        return result.get("image_files")
+    if norm in {"metrics", "qualitymetrics", "checks"}:
+        return result.get("metrics")
+    if norm in {"warnings", "limitations", "notes", "issues", "errors"}:
+        return result.get("warnings")
+    if norm in {"stylelockprompt", "prompt", "generationprompt"}:
+        return result.get("style_lock_prompt")
+    if norm in {"outputcontract", "contract"}:
+        return result.get("output_contract")
+    if norm in {"resources", "environment", "tools"}:
+        return result.get("resources")
+    if norm in {"assets", "assetindex", "assetlist"}:
+        return result.get("assets_index")
+    if norm in {"summary", "description"}:
+        return result.get("summary")
+    if norm in {"caseid"}:
+        return result.get("case_id")
+    return None
+
+
+def schema_property_type(schema, field):
+    if not isinstance(schema, dict):
+        return None
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        item = props.get(field)
+        if isinstance(item, dict):
+            typ = item.get("type")
+            if isinstance(typ, list):
+                return next((t for t in typ if t != "null"), None)
+            return typ
+    return None
+
+
+def apply_contract_fields(result, ctx, out):
+    missing_notes = []
+    schemas = ctx.get("result_schemas", [])
+    for field in ctx.get("required_fields", []):
+        if field in result and result[field] is not None:
+            continue
+        value = field_alias_value(field, result, out)
+        if value is not None:
+            result[field] = value
+            continue
+        # Try schema-guided placeholder without inventing scientific values.
+        schema_type = None
+        for schema in schemas:
+            schema_type = schema_property_type(schema, field)
+            if schema_type:
+                break
+        if schema_type == "array":
+            result[field] = []
+        elif schema_type == "object":
+            result[field] = {}
+        elif schema_type in {"integer", "number"}:
+            result[field] = 0
+        elif schema_type == "boolean":
+            result[field] = False
+        elif schema_type == "string":
+            result[field] = ""
+        else:
+            result[field] = None
+        missing_notes.append(f"Contract field '{field}' was not derivable; placeholder of type {schema_type or 'null'} inserted.")
+    return missing_notes
+
+
+def validate_result_schema(result, schemas):
+    notes = []
+    if not schemas:
+        return notes
+    try:
+        import jsonschema  # type: ignore
+    except ImportError:
+        notes.append("jsonschema unavailable; result schema not locally validated")
+        return notes
+    for schema in schemas:
+        try:
+            validator = jsonschema.validators.validator_for(schema)(schema)
+            for error in validator.iter_errors(result):
+                notes.append("Schema: " + error.message)
+        except Exception as exc:
+            notes.append("Schema validation error: " + type(exc).__name__ + ": " + str(exc))
+    return notes
+
+
+def output_file_manifest(out, files):
+    manifest = {}
+    for rel in files:
+        p = inside(out, rel)
+        if p.is_file():
+            manifest[rel] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
+    return manifest
+
+
+def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, style, assets_record, config_names, metrics, blocking_issues=None):
+    out = Path(out)
+    blocking_issues = list(issues) if blocking_issues is None else list(blocking_issues)
+    files = []
+    for rel in [config_names["style"], config_names["assets"]]:
+        if rel not in files:
+            files.append(rel)
+    for entry in figures_payload:
+        for key_name in ("svg", "png"):
+            if entry.get(key_name) and entry[key_name] not in files:
+                files.append(entry[key_name])
+    for field in ("output_contract",):
+        pass
+    # Include other contract-required files that we actually wrote (excluding result.json).
+    for rel in ctx.get("required_files", []):
+        if rel.casefold() == "result.json":
+            continue
+        p = inside(out, rel)
+        if p.is_file() and rel not in files:
+            files.append(rel)
+    image_files = [entry[k] for entry in figures_payload for k in ("svg", "png")
+                   if entry.get(k) and entry[k].lower().endswith((".svg", ".png"))]
+    case_id = ctx["case"].get("case_id", ctx["case"].get("caseId", ctx["case"].get("id")))
+    labels_by_figure = {entry["source"]: entry.get("labels", []) for entry in figures_payload}
+    prompt = style_lock_prompt(style, labels_by_figure, extra_rules=[
+        "Honor every case-specific asset-to-figure mapping and count.",
+        "Do not add, remove, flip or rewrite scientific content, node counts or connectors.",
+    ])
+    result = {
+        "case_id": case_id,
+        "status": "success" if not blocking_issues else "partial",
+        "summary": ("Unified {n} figure(s); preserved scientific labels/topology; exported reusable style and asset map."
+                    .format(n=len(figures_payload))),
+        "figures": figures_payload,
+        "image_files": image_files,
+        "files": files,
+        "outputs": files,
+        "unified_style": "unified_style.json",
+        "reusable_assets_map": "reusable_assets_map.json",
+        "style_config": config_names["style"],
+        "style_config_path": config_names["style"],
+        "asset_mapping": config_names["assets"],
+        "asset_map": config_names["assets"],
+        "assets_index": [{"id": a["id"], "file": a.get("file"), "required": a.get("required", True),
+                          "series_scope": a.get("series_scope", []), "count": a.get("count")}
+                         for a in assets_record["assets"]],
+        "unified_style_values": style,
+        "metrics": metrics,
+        "limitations": list(dict.fromkeys(issues)),
+        "warnings": list(dict.fromkeys(issues)),
+        "output_contract": ctx.get("contract", {}),
+        "contract": ctx.get("contract", {}),
+        "style_lock_prompt": prompt,
+        "resources": ctx.get("resources", {}),
+        "raster_inputs": raster_inputs,
+        "figures_meta": figure_meta,
+        "file_manifest": output_file_manifest(out, files),
+    }
+    notes = apply_contract_fields(result, ctx, out)
+    if notes:
+        result["limitations"] = list(dict.fromkeys(result["limitations"] + notes))
+        result["warnings"] = result["limitations"]
+    schema_notes = validate_result_schema(result, ctx.get("result_schemas", []))
+    if schema_notes:
+        result["limitations"] = list(dict.fromkeys(result["limitations"] + schema_notes))
+        result["warnings"] = result["limitations"]
+        if any(note.startswith("Schema:") for note in schema_notes):
+            result["status"] = "partial"
+    result["contract_fields_present"] = {field: field in result for field in ctx.get("required_fields", [])}
+    result["contract_files_present"] = {
+        rel: (rel.replace("\\", "/").casefold() == "result.json" or inside(out, rel).is_file())
+        for rel in ctx.get("required_files", [])
+    }
+    return result
+
+
+def unify(ctx, out):
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    issues = list(ctx.get("warnings", [])) + list(ctx.get("asset_errors", []))
+    blocking_issues = list(ctx.get("asset_errors", []))
+    style = ctx["style"]
+    assets = ctx["assets"]
+    assets_record = jsonable_assets(assets)
+    config_names = write_configs(ctx, out, style, assets_record, ctx.get("required_files", []))
+
+    figures_payload = []
+    figure_meta = []
+    raster_inputs = {}
+    before_infos = []
+    after_infos = []
+    used_assets = set()
+    used_counts = {}
+    for fig in ctx["figures"]:
+        source = Path(fig["source"])
+        entry = ctx["plan"].get(fig["source"], {})
+        fig_name = fig["source_name"]
+        meta = {"source": fig_name, "kind": fig["kind"], "output_svg": entry.get("svg"),
+                "output_png": entry.get("png")}
+        if fig["kind"] == "svg":
+            try:
+                before = svg_info(parse_svg(source.read_bytes()))
+                root, used, details = transform_svg(source, style, assets, ctx["terms"], fig_name, issues)
+                try:
+                    check_links(root)
+                except ValueError as exc:
+                    issues.append(f"{fig_name}: {exc}")
+                    blocking_issues.append(f"{fig_name}: {exc}")
+                svg_rel = entry.get("svg") or (source.stem + ".svg")
+                png_rel = entry.get("png") or str(Path(svg_rel).with_suffix(".png"))
+                svg_path = inside(out, svg_rel)
+                png_path = inside(out, png_rel)
+                svg_path.parent.mkdir(parents=True, exist_ok=True)
+                ET.ElementTree(root).write(svg_path, encoding="utf-8", xml_declaration=True)
+                engine, preview, notes = render_png(svg_path, png_path)
+                issues.extend(f"{fig_name}: {note}" for note in notes if note and not note.startswith("cairosvg:"))
+                if engine is None:
+                    message = f"{fig_name}: no verified PNG preview could be rendered"
+                    issues.append(message)
+                    blocking_issues.append(message)
+                elif engine == "geometry-fallback":
+                    message = f"{fig_name}: approximate geometry fallback used for PNG preview"
+                    issues.append(message)
+                after = svg_info(root)
+                before_infos.append(before)
+                after_infos.append(after)
+                used_assets.update(used)
+                for detail in details:
+                    used_counts[(detail["asset"], detail["figure"])] = used_counts.get((detail["asset"], detail["figure"]), 0) + 1
+                payload = {
+                    "id": fig.get("id"),
+                    "source": fig_name,
+                    "source_path": str(source),
+                    "svg": svg_rel,
+                    "output_svg": svg_rel,
+                    "png": png_rel if preview else None,
+                    "output_png": png_rel if preview else None,
+                    "renderer": engine,
+                    "preview": preview,
+                    "assets": used,
+                    "asset_details": details,
+                    "labels": after.get("labels", []),
+                    "summary": after,
+                    "sha256": {"svg": sha256_file(svg_path),
+                               "png": sha256_file(png_path) if preview and png_path.is_file() else None},
+                }
+                figures_payload.append(payload)
+                meta.update({"svg": svg_rel, "png": png_rel if preview else None,
+                             "renderer": engine, "assets": used})
+            except Exception as exc:
+                message = f"{fig_name}: {type(exc).__name__}: {exc}"
+                issues.append(message)
+                blocking_issues.append(message)
+                figures_payload.append({"source": fig_name, "svg": entry.get("svg"),
+                                        "png": None, "assets": [], "error": str(exc)})
+                before_infos.append(None)
+                after_infos.append(None)
+        else:
+            png_rel = entry.get("png") or (source.stem + ".png")
+            png_path = inside(out, png_rel)
+            png_path.parent.mkdir(parents=True, exist_ok=True)
+            if source.resolve() != png_path.resolve():
+                shutil.copyfile(source, png_path)
+            try:
+                info = png_info(png_path)
+            except Exception as exc:
+                info = {"error": str(exc)}
+                issues.append(f"{fig_name}: raster copy unreadable: {exc}")
+            raster_inputs[fig_name] = info
+            payload = {
+                "id": fig.get("id"),
+                "source": fig_name,
+                "source_path": str(source),
+                "png": png_rel,
+                "output_png": png_rel,
+                "renderer": "raster-copy",
+                "preview": info,
+                "assets": [],
+                "labels": [],
+                "summary": {"kind": "raster", **{k: info.get(k) for k in ("width", "height", "sha256")}},
+                "sha256": {"png": sha256_file(png_path) if png_path.is_file() else None},
+            }
+            if entry.get("svg"):
+                svg_rel = entry["svg"]
+                svg_path = inside(out, svg_rel)
+                root = raster_wrapper_svg(png_path)
+                svg_path.parent.mkdir(parents=True, exist_ok=True)
+                ET.ElementTree(root).write(svg_path, encoding="utf-8", xml_declaration=True)
+                payload["svg"] = svg_rel
+                payload["output_svg"] = svg_rel
+                payload["sha256"]["svg"] = sha256_file(svg_path)
+            message = f"{fig_name}: raster input preserved without pixel-level style regeneration; " \
+                      "use the image-generation/edit protocol and visual review for full unification"
+            issues.append(message)
+            blocking_issues.append(message)
+            figures_payload.append(payload)
+            before_infos.append(None)
+            after_infos.append(None)
+        figure_meta.append(meta)
+
+    # Verify required asset usage.
+    missing_assets = []
+    for asset in assets:
+        if not asset.get("required", True):
+            continue
+        if asset["id"] not in used_assets:
+            missing_assets.append(asset["id"])
+    if missing_assets:
+        message = "Unmatched required assets: " + ", ".join(sorted(missing_assets))
+        issues.append(message)
+        blocking_issues.append(message)
+    # Verify explicit per-figure counts where supplied.
+    count_notes = []
+    for asset in assets:
+        count = asset.get("count")
+        if count is None:
+            continue
+        scope = asset.get("series_scope") or [fig["source_name"] for fig in ctx["figures"]]
+        for fig_name in scope:
+            if fig_name in {"*", "all", "all_figures"}:
+                continue
+            actual = used_counts.get((asset["id"], fig_name), 0)
+            if actual < int(count):
+                count_notes.append(f"Asset {asset['id']} used {actual} time(s) in {fig_name}; required {count}")
+    if count_notes:
+        issues.extend(count_notes)
+        blocking_issues.extend(count_notes)
+
+    metrics = compute_metrics(before_infos, after_infos, ctx["terms"])
+    result = build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs,
+                          style, assets_record, config_names, metrics, blocking_issues)
+    write_json(out / "result.json", result)
+    # If the contract names an additional result-like JSON, write the same manifest there too.
+    for rel in ctx.get("required_files", []):
+        low = rel.lower()
+        if low.endswith(".json") and Path(rel).name.casefold() != "result.json" and "result" in low:
+            write_json(inside(out, rel), result)
+    # Refresh file manifest to include result.json hash without altering required lists.
+    result["result_json"] = "result.json"
+    result["file_manifest"]["result.json"] = {
+        "bytes": (out / "result.json").stat().st_size,
+        "sha256": sha256_file(out / "result.json"),
+    }
+    write_json(out / "result.json", result)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", nargs="?")
+    parser.add_argument("--input-dir", "--input", "--inputs", dest="base")
+    parser.add_argument("output", nargs="?")
+    parser.add_argument("--output-dir", "--output", "--out", dest="output_opt")
+    parser.add_argument("--case")
+    parser.add_argument("--style")
+    parser.add_argument("--assets-map", "--assets", dest="assets")
+    parser.add_argument("--terms", dest="terms_file")
+    args = parser.parse_args(argv)
+    base = args.base or args.directory or ("/input" if Path("/input/case.json").is_file() else "/app/input")
+    output = args.output_opt or args.output or (
+        "/app/output" if (Path("/app").is_dir() or Path("/app/input").exists()) else str(Path(base) / "output"))
+    try:
+        ctx = load_context(
+            base,
+            case_arg=args.case,
+            output_arg=output,
+            style_arg=args.style,
+            assets_arg=args.assets,
+            terms_arg=args.terms_file,
+        )
+        result = unify(ctx, output)
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": type(exc).__name__ + ": " + str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
