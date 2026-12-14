@@ -14,10 +14,11 @@
 
 1. 读取输入环境中 `environment/resources.yaml`（以及 `inspect_series.py` 输出的 `resources` 字段），确认是否存在可用的图像生成/图像编辑工具、模型名或端点。
 2. 只记录工具/模型名称与调用方式，不得把账号、密码、令牌或 API Key 写入交付文件。
-3. 若环境提供了图像工具：
+3. 若环境提供了图像工具，**必须实际调用工具完成要求的图编，不得只生成提示词后结束**：
    - 按其接口要求传入源图、参考图、素材图和提示词；
    - 若工具需要输出路径，直接保存到 `/app/output` 的契约要求文件名；
-   - 记录实际调用的模型/工具名到 `result.json` 的 `limitations` 或 `figures[].renderer`（由实际执行结果决定）。
+   - 每次调用记录源图、输出图、工具/模型名、完成状态和文件 SHA-256；
+   - 目视核对后再记录 `visual_review`，并将真实结果写入 `/app/work/image_generation_record.json`。
 4. 若环境没有可用图像工具：
    - **不得伪造调用或声称已生成位图统一稿**；
    - 对 SVG 仍可走确定性路径；
@@ -67,24 +68,42 @@
 ## 5. 生成后的验证与重装元数据
 
 1. 把模型输出保存到 `/app/output` 的契约要求文件名，不得覆盖输入文件。
-2. 若生成的是位图且契约还要求 SVG，可用自包含 SVG 包装或重新编辑；如契约只要求 PNG，则保留 PNG 并在 `result.json` 中记录实际文件。
-3. 重装结果元数据并审计：
+2. 若生成的是位图且契约还要求 SVG，用新的 PNG 重建自包含 SVG 包装；如契约只要求 PNG，则保留 PNG 并在 `result.json` 中记录实际文件。
+3. 用视觉检查工具对照原图与成品，确认对象数量、箭头方向、连线关系、逐字标签、指定素材、配色、字体与布局均未偏离。未做检查时不得声称已完成视觉复核。
+4. 创建真实调用记录 `/app/work/image_generation_record.json`（以下仅为字段结构示例，工具名、模型名和文件名必须替换为实际值）：
+
+```json
+{
+  "tool": "actual-image-tool",
+  "model": "actual-model-or-null",
+  "calls": [{
+    "source": "figure.png",
+    "output": "figure_unified.png",
+    "status": "completed",
+    "visual_review": {
+      "labels_preserved": true,
+      "topology_preserved": true,
+      "assets_preserved": true,
+      "style_consistent": true
+    }
+  }]
+}
+```
+
+脚本会重新计算输出 SHA-256；记录中的输出不存在、哈希不匹配、含凭据字段或缺少工具名时拒绝接受。没有实际目视检查时不得填写 `visual_review`。
+
+5. 重装结果元数据并审计：
 
 ```bash
 python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
-  --case /input/case.json
+  --case /input/case.json \
+  --image-generation-record /app/work/image_generation_record.json
 python3 /skills/weekly-skill/scripts/render_and_audit_series.py /input /app/output \
   --case /input/case.json \
   --comparison-sheet-out /app/work/series_comparison_sheet.png
 ```
 
-4. 若可用视觉检查工具，打开 `/app/work/series_comparison_sheet.png` 对照原图与成品，确认：
-   - 对象数量、箭头方向、连线关系未变；
-   - 所有标签逐字可读、无错字/漏字/新增字；
-   - 每个对象使用的是指定素材；
-   - 配色、字体、描边、背景在系列图之间一致。
-
-5. 将实际观察到的限制写入 `result.json.limitations`，例如：
+6. 将实际观察到的限制写入 `result.json.limitations`，例如：
    - 使用的渲染器/生成模型名称与版本（若可知）；
    - 位图内部标签或拓扑仍需人工复核；
    - 某些素材/字体在环境中不可用；
