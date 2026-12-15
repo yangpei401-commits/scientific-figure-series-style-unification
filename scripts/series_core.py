@@ -1917,6 +1917,8 @@ def text_layout_warnings(root, font_report=None):
     font_path = font_report.get("path")
     x0, y0, canvas_width, canvas_height = svg_box(root)
     warnings, text_boxes, asset_boxes = [], [], []
+    clip_paths = {element.get("id"): element for element in root.iter()
+                  if local(element.tag) == "clipPath" and element.get("id")}
     all_rows = list(cascade(root))
     rows = [row for row in all_rows if is_visible_row(row)]
     for element, ancestors, own, style in all_rows:
@@ -1960,6 +1962,17 @@ def text_layout_warnings(root, font_report=None):
             text_boxes.append((box, label))
         if left < x0 - 0.5 or left + width > x0 + canvas_width + 0.5 or y < y0 - 0.5 or y > y0 + canvas_height + 0.5:
             warnings.append(f"Text outside canvas: {label}")
+        if not transformed:
+            clip_reference = next((node.get("clip-path") for node in (element, *reversed(ancestors))
+                                   if node.get("clip-path")), None)
+            match = URL_RE.search(clip_reference or "")
+            clip = clip_paths.get(match.group(1).lstrip("#")) if match else None
+            clip_rect = next((child for child in clip if local(child.tag) == "rect"), None) if clip is not None else None
+            if clip_rect is not None:
+                clip_box = (number(clip_rect.get("x")), number(clip_rect.get("y")),
+                            number(clip_rect.get("width")), number(clip_rect.get("height")))
+                if intersection(box, clip_box) < 0.98 * box[2] * box[3]:
+                    warnings.append(f"Text may be clipped by clipPath: {label}")
         for ancestor in reversed(ancestors):
             if local(ancestor.tag) != "g" or not (
                     re.search(r"node|step|stage|box|cell|panel|module", element_role(ancestor)) or category_key(ancestor)):
