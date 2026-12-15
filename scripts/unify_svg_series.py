@@ -22,14 +22,14 @@ sys.dont_write_bytecode = True
 
 from series_case import collect_required_fields, collect_required_files, load_context, read_yaml_like
 from series_core import (
-    build_term_replacer, check_links, inside, normalize_style, number, parse_svg, png_info,
-    raster_wrapper_svg, read_json, render_png, sha256_file, style_lock_prompt, svg_info,
-    svg_tag, transform_svg, write_json,
+    build_term_replacer, check_links, flatten_fields, inside, normalize_style, number, parse_svg, png_info,
+    raster_wrapper_svg, read_json, render_png, sha256_file, style_lock_prompt, svg_box, svg_info,
+    svg_tag, transform_svg, write_json, text_layout_warnings,
 )
-from series_core import build_term_replacer as _build_term_replacer
+from science_integrity import integrity_report
 
 
-def jsonable_assets(assets):
+def jsonable_assets(assets, base=None):
     records = []
     for asset in assets:
         record = {
@@ -44,7 +44,13 @@ def jsonable_assets(assets):
             "sha256": asset.get("sha256", ""),
         }
         if asset.get("source_file"):
-            record["source_file"] = asset["source_file"]
+            source_file = Path(asset["source_file"])
+            if base:
+                try:
+                    source_file = Path(os.path.relpath(source_file, base))
+                except ValueError:
+                    source_file = Path(source_file.name)
+            record["source_file"] = source_file.as_posix()
         if asset.get("source_svg"):
             record["source_svg"] = asset["source_svg"]
         if asset.get("data_uri"):
@@ -347,7 +353,50 @@ def output_file_manifest(out, files):
     return manifest
 
 
-def image_generation_summary(ctx, figure_meta, record=None):
+def image_generation_jobs(ctx, figure_meta, figures_payload):
+    payload_by_source = {str(row.get("source")): row for row in figures_payload}
+    jobs = []
+    reference = ctx.get("reference")
+    if reference:
+        reference = Path(os.path.relpath(reference, ctx["base"])).as_posix()
+    for meta in figure_meta:
+        source = str(meta.get("source"))
+        payload = payload_by_source.get(source, {})
+        output = meta.get("svg") if meta.get("kind") == "svg" else meta.get("png")
+        relevant_assets = []
+        for asset in ctx.get("assets", []):
+            scope = asset.get("series_scope", [])
+            if not scope or source in scope or any(str(token) in {"*", "all", "all_figures"} for token in scope):
+                relevant_assets.append({"id": asset["id"], "file": asset.get("file"),
+                                        "aliases": asset.get("aliases", []), "sha256": asset.get("sha256")})
+        summary = payload.get("summary", {})
+        labels = payload.get("labels", [])
+        prompt = style_lock_prompt(ctx["style"], {source: labels}, extra_rules=[
+            "Use only the listed assets and preserve their exact count.",
+            "Preserve the listed canvas, node count, connector count, direction and every label verbatim.",
+            "Return the requested output file; do not return instructions or an unchanged input copy.",
+        ])
+        jobs.append({
+            "job_id": re.sub(r"[^A-Za-z0-9_.-]+", "-", source),
+            "source": source,
+            "kind": meta.get("kind"),
+            "input": payload.get("source_path", source),
+            "output": output,
+            "preview": meta.get("png"),
+            "reference": reference,
+            "assets": relevant_assets,
+            "canvas": {name: summary.get(name) for name in ("viewBox", "width", "height")},
+            "scientific_constraints": {"labels": labels, "node_count": summary.get("node_count"),
+                                       "edge_count": summary.get("edge_count"),
+                                       "direction": summary.get("direction")},
+            "style_lock": ctx["style"],
+            "prompt": prompt,
+            "status": "pending",
+        })
+    return jobs
+
+
+def image_generation_summary(ctx, figure_meta, record=None, figures_payload=None):
     def requested(value):
         if isinstance(value, dict):
             for name, child in value.items():
@@ -378,9 +427,15 @@ def image_generation_summary(ctx, figure_meta, record=None):
         status = "ready_for_model"
     else:
         status = "required_unavailable"
+    jobs = image_generation_jobs(ctx, figure_meta, figures_payload or []) if required else []
+    visual_review = {str(call.get("source")): call.get("visual_review") for call in calls
+                     if call.get("status") == "completed"}
     return {
         "required": required,
         "status": status,
+        "jobs": jobs,
+        "jobs_file": "image_generation_jobs.json" if required else None,
+        "visual_review": visual_review,
         "available_hints": ctx.get("resources", {}).get("image_generation_hints", []),
         "tool": (record or {}).get("tool") if isinstance(record, dict) else None,
         "model": (record or {}).get("model") if isinstance(record, dict) else None,
@@ -389,11 +444,46 @@ def image_generation_summary(ctx, figure_meta, record=None):
     }
 
 
+def evidence_report(ctx, figures_payload, generation):
+    return {
+        "scientific_integrity": {str(row.get("source")): row.get("integrity") for row in figures_payload
+                                 if row.get("integrity") is not None},
+        "text_geometry_method": "Independent raw-XML text, geometry, marker and ancestor-transform comparison; asset payloads excluded.",
+        "renderers": {str(row.get("source")): row.get("renderer") for row in figures_payload},
+        "png_render_policy": {str(row.get("source")): row.get("render_policy") for row in figures_payload
+                              if row.get("render_policy") is not None},
+        "font": ctx.get("font", {}),
+        "layout_warnings": {str(row.get("source")): row.get("layout_warnings", []) for row in figures_payload},
+        "visual_review": generation.get("visual_review", {}),
+        "heuristic_limitations": [
+            "Palette/font/stroke metrics are visible-SVG summary statistics, not scientific correctness scores.",
+            "Node and connector counts use semantic roles plus geometry heuristics; raw-XML signatures are the stronger integrity check.",
+            "Text overflow checks are conservative and do not replace visual review of clipping, overlap or generated raster content; pairwise overlap skips transformed text boxes.",
+            "Image-generation records prove file-backed execution and digest consistency, not model identity or scientific fidelity.",
+        ],
+    }
+
+
 def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, style, assets_record, config_names, metrics,
                  blocking_issues=None, image_generation_record=None):
     out = Path(out)
     blocking_issues = list(issues) if blocking_issues is None else list(blocking_issues)
+    generation = image_generation_summary(ctx, figure_meta, image_generation_record, figures_payload)
+    if generation["required"]:
+        for job in generation["jobs"]:
+            call = next((item for item in generation["calls"] if item.get("source") == job["source"] and
+                         item.get("output") == job["output"] and item.get("status") == "completed"), None)
+            if call and not call.get("visual_review"):
+                message = f"{job['source']}: completed image generation requires visual scientific-content review"
+                issues.append(message)
+                blocking_issues.append(message)
+        write_json(out / "image_generation_jobs.json", {
+            "version": 1, "case_id": ctx["case"].get("case_id", ctx["case"].get("caseId", ctx["case"].get("id"))),
+            "jobs": generation["jobs"],
+        })
     files = []
+    if generation["required"]:
+        files.append("image_generation_jobs.json")
     for rel in [config_names["style"], config_names["assets"]]:
         if rel not in files:
             files.append(rel)
@@ -422,8 +512,18 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
         "case_id": case_id,
         "status": "success" if not blocking_issues else "partial",
         "summary": ("Unified {n} figure(s); preserved scientific labels/topology; exported reusable style and asset map."
-                    .format(n=len(figures_payload))),
-        "image_generation": image_generation_summary(ctx, figure_meta, image_generation_record),
+                    .format(n=len(figures_payload)) if not blocking_issues else
+                    "Partial outputs generated; scientific or contract issues require resolution."),
+        "image_generation": generation,
+        "evidence": evidence_report(ctx, figures_payload, generation),
+        "metric_scope": {
+            "palette_overlap_ratio": "Visible SVG summary colors only; semantic data/legend colors are preserved separately.",
+            "font_size_variance": "Normalized visible SVG font sizes; not a raster OCR measurement.",
+            "stroke_width_variance": "Normalized visible SVG strokes; data-series strokes may intentionally differ.",
+            "node_conservation_ratio": "Semantic/heuristic counts; see per-figure raw-XML integrity signatures for exact comparison.",
+            "label_conservation_ratio": "Visible SVG text comparison after authorized terminology replacement.",
+        },
+        "font": ctx.get("font", {}),
         "figures": figures_payload,
         "image_files": image_files,
         "files": files,
@@ -479,6 +579,22 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
     return result
 
 
+def figure_png_scale(ctx, source):
+    fields = flatten_fields({"case": ctx.get("case", {}), "contract": ctx.get("contract", {}),
+                             "style": ctx.get("style", {})})
+    _, _, width, height = svg_box(parse_svg(Path(source).read_bytes()))
+    scale = number(fields.get("pngscale", fields.get("renderscale", 2.0)), 2.0)
+    target_width = number(fields.get("pngwidth", fields.get("targetwidth", 0)), 0.0)
+    target_height = number(fields.get("pngheight", fields.get("targetheight", 0)), 0.0)
+    if target_width > 0 and width > 0:
+        scale = target_width / width
+    elif target_height > 0 and height > 0:
+        scale = target_height / height
+    return max(0.1, min(scale, 8.0)), {"requested_scale": scale, "target_width": target_width or None,
+                                      "target_height": target_height or None,
+                                      "source_width": width, "source_height": height}
+
+
 def unify(ctx, out):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -486,7 +602,7 @@ def unify(ctx, out):
     blocking_issues = list(ctx.get("asset_errors", []))
     style = ctx["style"]
     assets = ctx["assets"]
-    assets_record = jsonable_assets(assets)
+    assets_record = jsonable_assets(assets, ctx["base"])
     config_names = write_configs(ctx, out, style, assets_record, ctx.get("required_files", []))
 
     figures_payload = []
@@ -504,8 +620,16 @@ def unify(ctx, out):
                 "output_png": entry.get("png")}
         if fig["kind"] == "svg":
             try:
-                before = svg_info(parse_svg(source.read_bytes()))
+                original_root = parse_svg(source.read_bytes())
+                before = svg_info(original_root)
                 root, used, details = transform_svg(source, style, assets, ctx["terms"], fig_name, issues)
+                integrity = integrity_report(original_root, root, assets, ctx["terms"])
+                layout_warnings = text_layout_warnings(root, ctx.get("font"))
+                issues.extend(f"{fig_name}: {message}" for message in layout_warnings)
+                if not integrity["ok"]:
+                    for message in integrity["errors"]:
+                        issues.append(f"{fig_name}: {message}")
+                        blocking_issues.append(f"{fig_name}: {message}")
                 try:
                     check_links(root)
                 except ValueError as exc:
@@ -517,7 +641,8 @@ def unify(ctx, out):
                 png_path = inside(out, png_rel)
                 svg_path.parent.mkdir(parents=True, exist_ok=True)
                 ET.ElementTree(root).write(svg_path, encoding="utf-8", xml_declaration=True)
-                engine, preview, notes = render_png(svg_path, png_path)
+                render_scale, render_policy = figure_png_scale(ctx, source)
+                engine, preview, notes = render_png(svg_path, png_path, scale=render_scale)
                 issues.extend(f"{fig_name}: {note}" for note in notes if note and not note.startswith("cairosvg:"))
                 if engine is None:
                     message = f"{fig_name}: no verified PNG preview could be rendered"
@@ -527,6 +652,8 @@ def unify(ctx, out):
                     message = f"{fig_name}: approximate geometry fallback used for PNG preview"
                     issues.append(message)
                 after = svg_info(root)
+                if preview and render_policy.get("source_width"):
+                    render_policy["actual_scale"] = preview["width"] / render_policy["source_width"]
                 before_infos.append(before)
                 after_infos.append(after)
                 used_assets.update(used)
@@ -535,12 +662,15 @@ def unify(ctx, out):
                 payload = {
                     "id": fig.get("id"),
                     "source": fig_name,
-                    "source_path": str(source),
+                    "source_path": Path(os.path.relpath(source, ctx["base"])).as_posix(),
+                    "integrity": integrity,
+                    "layout_warnings": layout_warnings,
                     "svg": svg_rel,
                     "output_svg": svg_rel,
                     "png": png_rel if preview else None,
                     "output_png": png_rel if preview else None,
                     "renderer": engine,
+                    "render_policy": render_policy,
                     "preview": preview,
                     "assets": used,
                     "asset_details": details,
@@ -575,7 +705,7 @@ def unify(ctx, out):
             payload = {
                 "id": fig.get("id"),
                 "source": fig_name,
-                "source_path": str(source),
+                "source_path": Path(os.path.relpath(source, ctx["base"])).as_posix(),
                 "png": png_rel,
                 "output_png": png_rel,
                 "renderer": "raster-copy",
@@ -599,6 +729,7 @@ def unify(ctx, out):
             issues.append(message)
             blocking_issues.append(message)
             figures_payload.append(payload)
+            meta.update({"png": png_rel, "svg": payload.get("svg")})
             before_infos.append(None)
             after_infos.append(None)
         figure_meta.append(meta)
@@ -625,8 +756,8 @@ def unify(ctx, out):
             if fig_name in {"*", "all", "all_figures"}:
                 continue
             actual = used_counts.get((asset["id"], fig_name), 0)
-            if actual < int(count):
-                count_notes.append(f"Asset {asset['id']} used {actual} time(s) in {fig_name}; required {count}")
+            if actual != int(count):
+                count_notes.append(f"Asset {asset['id']} used {actual} time(s) in {fig_name}; required exactly {count}")
     if count_notes:
         issues.extend(count_notes)
         blocking_issues.extend(count_notes)
