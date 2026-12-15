@@ -49,6 +49,8 @@
 
 若没有结构化样式文件，脚本会从参考图提取主要文字色、节点填充/描边、连线色、字体与线宽，并从 `task.md` 中的十六进制色值与字体描述补充。
 
+普通节点使用统一填充/描边；`data-role` / 语义角色标记为数据系列、图例、色阶或坐标轴的元素保留数据驱动颜色。显式 `data-category`、`data-series`、`data-group`、`data-type` 等类别键在整个系列中按排序映射到稳定的 `category_colors`，同一类别键不会因各图旧填色不同而改变映射。复杂开放路径只有在角色或简单连线几何支持时才归为 connector；图标、数据曲线和科学符号不按开放路径一律归类。
+
 需要覆盖样式时，在 `/app/work/style_override.json` 写一个合法 JSON，例如：
 
 ```json
@@ -76,6 +78,10 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
   --case /input/case.json --style /app/work/style_override.json
 ```
 
+PNG 默认从矢量源按 2× 渲染。案例或样式可设置 `png_scale` / `render_scale`，或设置 `png_width` / `target_width`、`png_height` / `target_height`；目标宽度优先，按比例计算另一维。每张图记录源尺寸、请求缩放和实际缩放，审计检查显式目标尺寸。
+
+字体会通过 `fc-match`、Matplotlib 字体管理器或 Windows 字体目录解析。请求字体不可用时，统一采用可解析的回退字体并记录 `font.requested/resolved/substituted`；不会在结果中伪称请求字体已安装。文字越界、可能超出节点、文字—图标与文字—文字重叠作为保守警告报告，需人工目视确认；带 transform 的文字不参与成对重叠推断。
+
 ## 4. 素材映射
 
 支持：
@@ -88,7 +94,9 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 
 匹配按素材 `id`、别名、文件名词干与图稿元素的 `id`、`class`、`data-name`、`data-asset`、`data-icon`、`data-node`、`data-label`、`aria-label`、`role`、`href` 词干、`inkscape:label` 等属性进行；外部 `<image>` / `<use>` 占位符会被替换为自包含图标。
 
-`series_scope` 可写图稿文件名、词干、图稿 `id` 或 1 起始序号；把已导出的 `reusable_assets_map.json` 用于新案例时，如果其中范围只指向旧图稿，脚本会自动泛化为当前系列可复用范围。
+嵌入保留占位元素的 transform、透明度、clip-path、mask 和 id。`preserveAspectRatio="none"` 使用非均匀缩放，`meet` 按原比例完整放入，`slice` 按原比例铺满并由嵌套视口裁切；`xMin/xMid/xMax` 与 `YMin/YMid/YMax` 对齐均参与定位。
+
+`series_scope` 可写图稿文件名、词干、图稿 `id` 或 1 起始序号。`count` 表示每张适用图稿中的精确出现次数，少于或多于该值均会失败；范围外或素材表未声明的内嵌图标也会被审计拒绝。只有通过 `--assets-map` 显式导入带 `reusable: true` 的已导出映射、且新案例没有自己的显式素材表时，只指向旧图稿的范围才可泛化到当前系列；普通案例中的失配范围保持失配并报告缺少素材。
 
 需要调整素材映射时，写 `/app/work/assets_map_adjusted.json` 并重跑：
 
@@ -124,12 +132,13 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 
 - `case_id`（原样保留输入类型与值）；
 - `status`（`success` 或 `partial`）；
-- `figures`：每张源图与输出 SVG/PNG、渲染器、预览摘要、已用素材、标签、结构摘要与 SHA-256；
+- `figures`：每张源图与输出 SVG/PNG、渲染器、预览摘要、已用素材、标签、结构摘要、raw-XML 完整性、布局警告、PNG 缩放与 SHA-256；
 - `files` / `outputs`：实际交付文件列表；
 - `unified_style`、`style_config`、`style_config_path`、`reusable_assets_map`、`asset_mapping`、`asset_map`；
-- `metrics`：色板重合度、字号/线宽方差、节点守恒率、标签守恒率、术语命中率；
+- `metrics`：色板重合度、字号/线宽方差、节点守恒率、标签守恒率、术语命中率；`metric_scope` 限定这些启发式指标的适用范围；
+- `evidence`：逐图 raw-XML 几何/文本签名、实际渲染器、字体可用性、PNG 缩放、布局警告与视觉复核状态；
 - `limitations` 与 `warnings`；
-- `image_generation`：是否必须生图、执行状态、真实工具/模型与文件哈希绑定的调用记录；
+- `image_generation`：是否必须生图、执行状态、逐图任务、真实工具/模型、视觉复核与文件哈希绑定的调用记录；需要时另写 `image_generation_jobs.json`；
 - `output_contract`、`style_lock_prompt`、`resources`、`raster_inputs`、`file_manifest`；
 - `contract_fields_present`、`contract_fields_valid`、`contract_placeholder_fields` 与 `contract_files_present`。
 
@@ -157,7 +166,9 @@ python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /in
 首次运行后会生成：
 
 - `/app/output/unified_style.json`（或契约指定的样式配置名）；
-- `/app/output/reusable_assets_map.json`（含素材内联 SVG/data URI、别名、范围和校验和）。
+- `/app/output/reusable_assets_map.json`（含素材内联 SVG/data URI、别名、范围和 SHA-256）。
+
+配置中的素材路径使用相对路径或内联内容加 SHA-256，不写开发机绝对路径；`result.json.figures[].source_path` 也使用相对输入目录的 POSIX 路径。字体文件路径等环境绝对路径仅作为本次运行证据，不作为复用配置依赖。
 
 处理新增或替换图稿时，直接把这两个文件传给新案例：
 
@@ -176,3 +187,5 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output 
 - 复杂 SVG 特性（滤镜、渐变网格、外部字体、脚本动画）可能被拒绝或不支持；脚本会报告限制，不伪造成功。
 - 本地缺少 `jsonschema` 时使用内置常见规则校验，不声称完成完整 JSON Schema 规范验证。
 - PNG 渲染优先调用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、svglib 或 Chromium；都不可用时才使用近似几何回退，并保留相应警告/限制。
+- raw-XML 完整性签名排除声明的素材占位符、嵌入素材负载和背景矩形，比较其余科学元素的几何、祖先变换、marker 与文本；它不判断科学结论本身是否正确。
+- 节点/连线数量、色板重合度和文字布局检查仍含启发式成分；位图内部科学内容不能由这些 SVG 指标证明，必须视觉复核。
