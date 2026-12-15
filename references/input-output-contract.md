@@ -80,7 +80,7 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 
 PNG 默认从矢量源按 2× 渲染。案例或样式可设置 `png_scale` / `render_scale`，或设置 `png_width` / `target_width`、`png_height` / `target_height`；目标宽度优先，按比例计算另一维。每张图记录源尺寸、请求缩放和实际缩放，审计检查显式目标尺寸。
 
-字体会通过 `fc-match`、Matplotlib 字体管理器或 Windows 字体目录解析。请求字体不可用时，统一采用可解析的回退字体并记录 `font.requested/resolved/substituted`；不会在结果中伪称请求字体已安装。文字越界、可能超出节点、文字—图标与文字—文字重叠作为保守警告报告，需人工目视确认；带 transform 的文字不参与成对重叠推断。
+字体会通过 `fc-match`、Matplotlib 字体管理器或 Windows 字体目录解析。请求字体不可用时，统一采用可解析的回退字体并记录 `font.requested/resolved/substituted`；不会在结果中伪称请求字体已安装。文字越界、可能超出节点、矩形 clip-path 裁剪、文字—图标与文字—文字重叠作为保守警告报告，需人工目视确认；带 transform 的文字不参与成对重叠推断。
 
 ## 4. 素材映射
 
