@@ -12,6 +12,7 @@ and warnings are reported while returning 0.
 """
 import argparse
 import json
+import os
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -23,10 +24,11 @@ from series_case import collect_required_fields, collect_required_files, load_co
 from series_core import (
     SHAPES, TEXT, build_term_replacer, cascade, check_links, inside, is_background, is_edge,
     is_visible_row, key, local, normalize_color, number, parse_svg, png_info, read_json,
-    render_png, sha256_file, svg_info, transform_svg, write_json,
+    render_png, semantic_role, preserved_semantic_colors, sha256_file, svg_info, text_layout_warnings, transform_svg, write_json,
 )
+from science_integrity import integrity_report
 from unify_svg_series import (
-    apply_contract_fields, build_result, compute_metrics, jsonable_assets, validate_result_schema,
+    apply_contract_fields, build_result, compute_metrics, figure_png_scale, jsonable_assets, validate_result_schema,
     write_configs,
 )
 
@@ -52,11 +54,14 @@ def tree_signature(node):
             [(tree_signature(child), (child.tail or "").strip()) for child in node])
 
 
-def style_outliers(root, style):
+def style_outliers(root, style, original_root=None):
     palette = {normalize_color(style.get(k)) for k in
                ("primary", "secondary", "accent", "background", "text_color", "node_fill",
                 "node_stroke", "edge_color")}
     palette.update(normalize_color(c) for c in style.get("palette", []))
+    palette.update(normalize_color(c) for c in style.get("category_colors", {}).values())
+    if original_root is not None:
+        palette.update(preserved_semantic_colors(original_root))
     palette.update({"none", "transparent"})
     width_values = {number(style.get("stroke_width"), 2.0), number(style.get("edge_width"), 2.0)}
     font_sizes = {str(style.get("font_size")), str(style.get("title_size"))}
@@ -66,12 +71,13 @@ def style_outliers(root, style):
         if not is_visible_row((element, ancestors, own, effective)):
             continue
         tag = local(element.tag)
+        role = semantic_role(element, effective, ancestors, root)
         if tag in SHAPES | TEXT:
             for prop in ("fill", "stroke"):
                 value = normalize_color(effective.get(prop))
                 if value not in palette and not value.startswith("url("):
                     problems.append(f"{prop}={value}")
-            if not str(effective.get("stroke", "none")).strip().lower() in {"none", "transparent", ""}:
+            if role not in {"data_mark", "legend"} and not str(effective.get("stroke", "none")).strip().lower() in {"none", "transparent", ""}:
                 actual_width = number(effective.get("stroke-width"), 1.0)
                 if not any(abs(actual_width - width) < 1e-6 for width in width_values):
                     problems.append("stroke-width=" + str(effective.get("stroke-width")))
@@ -142,7 +148,7 @@ def generation_call(record, source, output):
                  if call.get("source") == source and call.get("output") == normalized and call.get("status") == "completed"), None)
 
 
-def annotate_generation(payload, source_name, record, out, issues):
+def annotate_generation(payload, source_name, record, out, issues, base):
     call = (generation_call(record, source_name, payload.get("png")) or
             generation_call(record, source_name, payload.get("svg")))
     if call:
@@ -151,7 +157,7 @@ def annotate_generation(payload, source_name, record, out, issues):
         if not call.get("visual_review"):
             issues.append(f"{source_name}: image-generated output still requires visual scientific-content review")
     elif payload.get("kind") == "raster" and payload.get("preview"):
-        source_path = Path(payload["source_path"])
+        source_path = Path(base) / payload["source_path"]
         if source_path.is_file() and payload["preview"].get("sha256") != sha256_file(source_path):
             payload["renderer"] = "external-raster-edit-unverified"
             issues.append(f"{source_name}: raster differs from source but has no image-generation record")
@@ -161,7 +167,7 @@ def annotate_generation(payload, source_name, record, out, issues):
 def build_result_from_disk(ctx, out, image_generation_record=None):
     out = Path(out).resolve()
     style = ctx["style"]
-    assets_record = jsonable_assets(ctx["assets"])
+    assets_record = jsonable_assets(ctx["assets"], ctx["base"])
     config_names = write_configs(ctx, out, style, assets_record, ctx.get("required_files", []))
     issues = list(ctx.get("warnings", []))
     figures_payload = []
@@ -184,23 +190,31 @@ def build_result_from_disk(ctx, out, image_generation_record=None):
                 after_infos.append(None)
                 continue
             root = parse_svg(svg_path.read_bytes())
+            integrity = integrity_report(parse_svg(source.read_bytes()), root, ctx["assets"], ctx["terms"])
+            layout_warnings = text_layout_warnings(root, ctx.get("font"))
+            issues.extend(f"{fig_name}: {message}" for message in integrity["errors"] + layout_warnings)
             after = svg_info(root)
             before_infos.append(svg_info(parse_svg(source.read_bytes())))
             after_infos.append(after)
             preview = png_info(png_path) if png_path.is_file() else None
+            _, render_policy = figure_png_scale(ctx, source)
+            if preview and render_policy.get("source_width"):
+                render_policy["actual_scale"] = preview["width"] / render_policy["source_width"]
             if not preview:
                 issues.append("Missing PNG preview: " + png_rel)
             assets_used = [e.get("data-series-icon") for e in root.iter() if e.get("data-series-icon")]
             payload = {
-                "id": fig.get("id"), "source": fig_name, "source_path": str(source), "kind": "svg",
+                "id": fig.get("id"), "source": fig_name,
+                "source_path": Path(os.path.relpath(source, ctx["base"])).as_posix(), "kind": "svg",
+                "integrity": integrity, "layout_warnings": layout_warnings,
                 "svg": svg_rel, "output_svg": svg_rel,
                 "png": png_rel if preview else None, "output_png": png_rel if preview else None,
-                "renderer": None, "preview": preview, "assets": assets_used,
+                "renderer": None, "render_policy": render_policy, "preview": preview, "assets": assets_used,
                 "labels": after.get("labels", []), "summary": after,
                 "sha256": {"svg": sha256_file(svg_path),
                            "png": sha256_file(png_path) if preview else None},
             }
-            figures_payload.append(annotate_generation(payload, fig_name, image_generation_record, out, issues))
+            figures_payload.append(annotate_generation(payload, fig_name, image_generation_record, out, issues, ctx["base"]))
             figure_meta.append({"source": fig_name, "kind": "svg", "svg": svg_rel,
                                 "png": png_rel if preview else None, "assets": assets_used})
         else:
@@ -210,7 +224,8 @@ def build_result_from_disk(ctx, out, image_generation_record=None):
             if not preview:
                 issues.append("Missing output raster figure: " + png_rel)
             raster_inputs[fig_name] = preview or {}
-            payload = {"id": fig.get("id"), "source": fig_name, "source_path": str(source), "kind": "raster",
+            payload = {"id": fig.get("id"), "source": fig_name,
+                       "source_path": Path(os.path.relpath(source, ctx["base"])).as_posix(), "kind": "raster",
                        "png": png_rel if preview else None, "output_png": png_rel if preview else None,
                        "renderer": "raster-copy" if preview else None, "preview": preview,
                        "assets": [], "labels": [], "summary": {"kind": "raster", **(preview or {})},
@@ -219,7 +234,7 @@ def build_result_from_disk(ctx, out, image_generation_record=None):
                 payload["svg"] = entry["svg"]
                 payload["output_svg"] = entry["svg"]
                 payload["sha256"]["svg"] = sha256_file(inside(out, entry["svg"]))
-            figures_payload.append(annotate_generation(payload, fig_name, image_generation_record, out, issues))
+            figures_payload.append(annotate_generation(payload, fig_name, image_generation_record, out, issues, ctx["base"]))
             figure_meta.append({"source": fig_name, "kind": "raster", **{k: payload.get(k) for k in ("svg", "png")}})
             before_infos.append(None)
             after_infos.append(None)
@@ -377,6 +392,11 @@ def audit(ctx, out):
     generation = result.get("image_generation", {}) if isinstance(result, dict) else {}
     if generation.get("required") and generation.get("status") != "completed":
         errors.append("Required image generation/edit is incomplete: " + str(generation.get("status")))
+    for job in generation.get("jobs", []) if isinstance(generation.get("jobs"), list) else []:
+        call = next((item for item in generation.get("calls", []) if item.get("source") == job.get("source") and
+                     item.get("output") == job.get("output") and item.get("status") == "completed"), None)
+        if call and not call.get("visual_review"):
+            errors.append(f"{job.get('source')}: completed image generation has no visual review")
     for call in generation.get("calls", []) if isinstance(generation.get("calls"), list) else []:
         if isinstance(call, dict) and call.get("status") == "completed":
             output_rel = call.get("output")
@@ -408,6 +428,12 @@ def audit(ctx, out):
                     continue
                 original_root = parse_svg(source.read_bytes())
                 actual_root = parse_svg(svg_path.read_bytes())
+                integrity = integrity_report(original_root, actual_root, assets, ctx["terms"])
+                report["integrity"] = integrity
+                layout_warnings = text_layout_warnings(actual_root, ctx.get("font"))
+                report["layout_warnings"] = layout_warnings
+                warnings.extend(f"{fig_name}: {message}" for message in layout_warnings)
+                errors.extend(f"{fig_name}: {message}" for message in integrity["errors"])
                 check_links(actual_root)
                 before, after = svg_info(original_root), svg_info(actual_root)
                 before_infos.append(before)
@@ -423,7 +449,7 @@ def audit(ctx, out):
                 expected_labels = [replacer(label) for label in before.get("labels", [])]
                 if expected_labels != after.get("labels", []):
                     errors.append(f"{fig_name}: scientific text or qualifiers changed")
-                outliers = style_outliers(actual_root, style)
+                outliers = style_outliers(actual_root, style, original_root)
                 if outliers:
                     errors.append(f"{fig_name}: style outliers: " + ", ".join(outliers[:20]))
                 # Check fresh deterministic transform matches output (warning only, allows manual improvements).
@@ -453,6 +479,13 @@ def audit(ctx, out):
                                          "blank": preview.get("blank"), "sha256": preview.get("sha256")}
                     if preview.get("blank"):
                         errors.append(f"{fig_name}: blank PNG preview")
+                    _, render_policy = figure_png_scale(ctx, source)
+                    target_width = render_policy.get("target_width")
+                    target_height = render_policy.get("target_height")
+                    if target_width and preview.get("width") != round(target_width):
+                        errors.append(f"{fig_name}: PNG width {preview.get('width')} != requested {round(target_width)}")
+                    if target_height and preview.get("height") != round(target_height):
+                        errors.append(f"{fig_name}: PNG height {preview.get('height')} != requested {round(target_height)}")
                     if row and isinstance(row.get("preview"), dict) and row["preview"].get("sha256") != preview.get("sha256"):
                         errors.append(f"{fig_name}: result.figures preview digest mismatch")
                     if row and row.get("renderer") in {None, "geometry-fallback"}:
@@ -501,6 +534,28 @@ def audit(ctx, out):
     missing_assets = [a["id"] for a in assets if a.get("required", True) and a["id"] not in used_assets]
     if missing_assets:
         errors.append("Required assets not used: " + ", ".join(sorted(missing_assets)))
+    for index, fig in enumerate(ctx["figures"]):
+        fig_name = fig["source_name"]
+        tokens = {key(token) for token in (fig_name, fig.get("stem"), fig.get("id"), str(index + 1)) if token}
+        actual_assets = figures_report.get(fig_name, {}).get("assets", [])
+        for asset_id in actual_assets:
+            asset = next((item for item in assets if item["id"] == asset_id), None)
+            if asset is None:
+                errors.append(f"{fig_name}: undeclared asset {asset_id}")
+                continue
+            scope = asset.get("series_scope", [])
+            if scope and not any(str(token) in {"*", "all", "all_figures"} or key(token) in tokens for token in scope):
+                errors.append(f"{fig_name}: asset {asset_id} used outside its declared scope")
+    for asset in assets:
+        count = asset.get("count")
+        if count is None:
+            continue
+        for fig_name in asset.get("series_scope") or [fig["source_name"] for fig in ctx["figures"]]:
+            if fig_name in {"*", "all", "all_figures"}:
+                continue
+            actual = figures_report.get(fig_name, {}).get("assets", []).count(asset["id"])
+            if actual != int(count):
+                errors.append(f"Asset {asset['id']} used {actual} time(s) in {fig_name}; required exactly {count}")
     # Result file list consistency.
     if result:
         listed = set(output_files_from_result(result))
@@ -535,6 +590,15 @@ def audit(ctx, out):
         "warnings": warnings,
         "figures": figures_report,
         "metrics": recomputed,
+        "evidence": {
+            "scientific_integrity": {name: row.get("integrity") for name, row in figures_report.items()},
+            "layout_warnings": {name: row.get("layout_warnings", []) for name, row in figures_report.items()},
+            "font": ctx.get("font", {}),
+            "renderers": {str(row.get("source")): row.get("renderer") for row in result.get("figures", [])
+                          if isinstance(row, dict)},
+            "visual_review": generation.get("visual_review", {}),
+            "heuristic_limitations": "Style metrics are visible-SVG heuristics; raw-XML signatures and visual review are separate evidence.",
+        },
         "contract_fields_present": {f: f in result for f in ctx.get("required_fields", [])},
         "contract_fields_valid": result.get("contract_fields_valid", {}),
         "contract_placeholder_fields": result.get("contract_placeholder_fields", []),
