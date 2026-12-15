@@ -72,7 +72,7 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 3. 按术语表替换标签文本（若提供），不改未授权术语；保留数据驱动颜色与图例色，显式 `data-category` / `data-series` 等类别跨图映射到稳定调色板；
 4. 按别名与多属性（`id`、`class`、`data-name`、`data-asset`、`inkscape:label`、`href` 等）匹配并内嵌外部素材，`data-series-icon` 标识的图标不计入科学节点；逐图数量必须精确相等，范围不得越界；
 5. 保留素材原有 transform、透明度、clip/mask 与对齐，支持 `preserveAspectRatio` 的 `none`、`meet`、`slice`；`slice` 使用嵌套视口裁切；
-6. 检查字体实际可用性，字体替换与文字越界、文字—图标/文字重叠写入结果；不自动移动科学内容来消除警告；
+6. 检查字体实际可用性，字体替换与文字越界、clip-path 裁剪、文字—图标/文字重叠写入结果；不自动移动科学内容来消除警告；
 7. 输出统一后的 SVG、默认 2× 的 PNG 预览、`unified_style.json`、`reusable_assets_map.json`、按契约命名的样式/素材 JSON 别名，以及初始 `/app/output/result.json`；可用 `png_scale`、`png_width` 或 `png_height` 控制分辨率并保持宽高比。PNG 优先使用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、Chromium 等真实渲染后端，近似几何回退只作最后降级；
 8. 每张图写入独立 raw-XML 科学完整性签名与渲染证据；位图或显式生图要求同时生成 `/app/output/image_generation_jobs.json` 逐图任务清单。
 
