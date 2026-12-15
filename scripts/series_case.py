@@ -9,10 +9,10 @@ import shutil
 from pathlib import Path
 
 from series_core import (
-    DEFS, SHAPES, TEXT, URL_RE, XLINK_HREF, browser_renderers, build_term_replacer, cascade, check_links,
+    DEFS, SHAPES, TEXT, URL_RE, XLINK_HREF, browser_renderers, build_term_replacer, cascade, category_key, check_links,
     element_role, is_background, is_color, is_edge, is_visible_row, key, local, load_terms,
-    natural_key, normalize_color, normalize_style, number, parse_svg, read_json, safe_stem,
-    sha256_bytes, sha256_file, svg_box, svg_info, inside, image_data_uri, write_json,
+    natural_key, normalize_color, normalize_style, number, parse_svg, read_json, safe_stem, inspect_font,
+    sha256_bytes, sha256_file, svg_box, svg_info, semantic_role, inside, image_data_uri, write_json,
 )
 
 IMAGE_SUFFIXES = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -324,7 +324,7 @@ def extract_reference_style(root):
             fonts.append(str(style.get("font-family", "")))
             sizes.append(str(style.get("font-size", "")))
         elif tag in SHAPES:
-            edge = is_edge(element, style)
+            edge = is_edge(element, style, ancestors)
             fill = normalize_color(style.get("fill", "none"))
             stroke = normalize_color(style.get("stroke", "none"))
             if edge:
@@ -507,7 +507,8 @@ def collect_asset_entries(obj, base, case_dir, files, warnings, errors, default_
             required = False
         manifest = {"id": asset_id, "aliases": aliases, "required": required,
                     "series_scope": scope, "count": count, "file": "", "source_file": "",
-                    "kind": "svg", "source_svg": None, "data_uri": None, "sha256": ""}
+                    "kind": "svg", "source_svg": None, "data_uri": None, "sha256": "",
+                    "reusable": bool(raw.get("reusable", False))}
         if inline:
             try:
                 text = str(inline)
@@ -1027,6 +1028,55 @@ def inspect_resources(base, case, task_text):
     }
 
 
+def assign_category_colors(figures, style, warnings):
+    """Assign stable series-wide colors only to explicitly labelled semantic categories."""
+    keys = set()
+    for fig in figures:
+        if fig.get("kind") != "svg":
+            continue
+        try:
+            root = parse_svg(Path(fig["source"]).read_bytes())
+        except Exception:
+            continue
+        for element, ancestors, own, effective in cascade(root):
+            if not is_visible_row((element, ancestors, own, effective)) or local(element.tag) not in SHAPES:
+                continue
+            if semantic_role(element, effective, ancestors, root) == "node":
+                value = category_key(element, ancestors)
+                if value:
+                    keys.add(value)
+    if not keys:
+        return
+    base = [style.get("node_fill"), style.get("secondary"), style.get("accent"), style.get("primary")]
+    base += list(style.get("palette", []))
+    excluded = {normalize_color(style.get("background")), normalize_color(style.get("text_color"))}
+    colors = []
+    for color in base:
+        color = normalize_color(color)
+        if re.fullmatch(r"#[0-9a-f]{6}", color or "") and color not in excluded and color not in colors:
+            colors.append(color)
+    if not colors:
+        return
+    background = style.get("background", "#ffffff")
+    if not re.fullmatch(r"#[0-9a-f]{6}", str(background)):
+        background = "#ffffff"
+    def blend(color, fraction):
+        a = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+        b = tuple(int(background[i:i + 2], 16) for i in (1, 3, 5))
+        return "#%02x%02x%02x" % tuple(round(a[i] * (1 - fraction) + b[i] * fraction) for i in range(3))
+    cycle = 1
+    while len(colors) < len(keys):
+        for color in list(base):
+            normalized = normalize_color(color)
+            if re.fullmatch(r"#[0-9a-f]{6}", normalized or ""):
+                candidate = blend(normalized, min(0.18 * cycle, 0.72))
+                if candidate not in excluded and candidate not in colors:
+                    colors.append(candidate)
+        cycle += 1
+    style["category_colors"] = {name: colors[index] for index, name in enumerate(sorted(keys))}
+    style["category_palette"] = colors[:len(keys)]
+
+
 def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets_arg=None, terms_arg=None):
     base = Path(base).resolve()
     output = Path(output_arg).resolve() if output_arg else None
@@ -1050,6 +1100,14 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
             warnings.append(f"Reference SVG unreadable ({reference}): {exc}")
     style_raw, style_sources, _ = extract_style_raw(case, base, files, style_arg)
     style = normalize_style(style_raw, reference_info, task_text, warnings)
+    font_report = inspect_font(style.get("font_family"))
+    if font_report.get("substituted") and font_report.get("resolved"):
+        style["requested_font_family"] = font_report["requested"]
+        style["font_family"] = font_report["resolved"]
+        style.setdefault("typography", {})["font_family"] = font_report["resolved"]
+        warnings.append(f"Requested font {font_report['requested']} unavailable; using {font_report['resolved']}")
+    elif font_report.get("backend"):
+        style["font_resolution"] = {k: v for k, v in font_report.items() if k != "path"}
     asset_errors = []
     assets, asset_sources = collect_assets(case, base, case_dir, files, warnings, asset_errors, assets_arg)
     # After figures are known, merge case figure-level asset requirements into scopes.
@@ -1068,19 +1126,36 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
         for token in (fig.get("source_name"), fig.get("stem"), fig.get("id"), str(index + 1)):
             if token:
                 figure_tokens.add(key(token))
+    def has_explicit_assets(value):
+        if isinstance(value, dict):
+            for name, child in value.items():
+                if key(name) in {"assets", "assetsmap", "assetmap", "assetmapping", "icons", "materials",
+                                 "objectassets", "availableassets", "assetfiles"}:
+                    return True
+                if has_explicit_assets(child):
+                    return True
+        elif isinstance(value, list):
+            return any(has_explicit_assets(item) for item in value)
+        return False
+    allow_scope_generalization = bool(assets_arg) and bool(assets) and all(
+        asset.get("reusable") for asset in assets) and not has_explicit_assets(case)
     for asset in assets:
         scope = asset.get("series_scope", [])
         if not scope:
             continue
         matched = [s for s in scope if str(s) in {"*", "all", "all_figures"} or key(s) in figure_tokens]
         if not matched:
-            warnings.append(f"Asset {asset['id']} source scope referred to other figures; generalized for reuse")
-            asset["series_scope"] = []
+            if allow_scope_generalization:
+                warnings.append(f"Asset {asset['id']} source scope referred to old figures; generalized only for explicit reusable-map import")
+                asset["series_scope"] = []
+            else:
+                warnings.append(f"Asset {asset['id']} scope does not match current figures; scope retained")
         else:
             asset["series_scope"] = matched
     # Drop style/term reference files from figure candidates if they slipped in.
     pattern = re.compile(r"(^|[-_ ])(reference|ref|style|template|legend|example)($|[-_ ])", re.I)
     figures = [f for f in figures if not pattern.search(Path(f["source"]).stem)]
+    assign_category_colors(figures, style, warnings)
     terms, term_sources = collect_terms(case, base, files, warnings, terms_arg)
     contract = collect_contract(case, base, files, task_text, warnings)
     if isinstance(contract, dict) and style_arg and isinstance(style_arg, dict):
@@ -1119,6 +1194,7 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
         "task_text": task_text,
         "style_raw": style_raw,
         "style": style,
+        "font": font_report,
         "style_sources": style_sources,
         "reference": str(reference) if reference else None,
         "reference_info": {k: v for k, v in (reference_info or {}).items() if k != "info"},
@@ -1147,6 +1223,7 @@ def context_report(ctx):
             "output_svg": f.get("output_svg"), "output_png": f.get("output_png"),
         } for f in ctx["figures"]],
         "style": ctx["style"],
+        "font": ctx.get("font"),
         "style_sources": ctx["style_sources"],
         "reference": ctx["reference"],
         "assets": [{
