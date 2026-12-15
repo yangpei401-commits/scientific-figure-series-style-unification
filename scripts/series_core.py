@@ -503,20 +503,85 @@ def is_background(element, root) -> bool:
             and number(element.get("x", 0)) == x0 and number(element.get("y", 0)) == y0)
 
 
-def is_edge(element, style) -> bool:
+def _role_text(element, ancestors=()):
+    return " ".join([element_role(element), *(element_role(a) for a in ancestors)])
+
+
+def _has_semantic_role(element, ancestors, pattern):
+    return bool(re.search(pattern, _role_text(element, ancestors), re.I))
+
+
+def is_edge(element, style, ancestors=()) -> bool:
+    """Classify connectors without treating every open scientific path as an edge."""
     tag = local(element.tag)
+    if tag not in {"line", "polyline", "path", "polygon"}:
+        return False
+    if re.search(r"edge|link|connector|arrow|relation|flow", _role_text(element, ancestors), re.I):
+        return True
+    if any(element.get(name) for name in ("marker-end", "marker-start", "marker-mid")):
+        return True
+    # Explicit data/icon/plot roles take precedence over geometry heuristics.
+    if _has_semantic_role(element, ancestors,
+                          r"data|series|plot|curve|heatmap|axis|legend|icon|glyph|symbol|molecule|organelle"):
+        return False
     if tag in {"line", "polyline"}:
         return True
-    if tag in {"path", "polygon"}:
-        if str(style.get("fill", "")).lower() in {"none", "transparent"}:
-            return True
-        if "marker-end" in element.attrib or "marker-start" in element.attrib or "marker-mid" in element.attrib:
-            return True
-        if re.search(r"edge|link|connector|arrow|relation|flow", element_role(element)):
-            return True
-        if tag == "path" and not element.get("d", "").strip().lower().rstrip().endswith("z"):
-            return True
-    return False
+    if tag == "polygon":
+        return False
+    data = element.get("d", "").strip()
+    if not data or data.lower().rstrip().endswith("z") or is_transparent(style.get("fill")) is False:
+        return False
+    # Only simple, single-subpath strokes are plausible unlabelled connectors.
+    if len(re.findall(r"[Mm]", data)) != 1:
+        return False
+    commands = re.findall(r"[A-Za-z]", data)
+    return len(commands) <= 4 and not re.search(r"[Aa]", data)
+
+
+def semantic_role(element, style, ancestors=(), root=None):
+    if _has_semantic_role(element, ancestors, r"legend|colorbar|colourbar|color-scale|colormap"):
+        return "legend"
+    if _has_semantic_role(element, ancestors,
+                          r"data|series|plot|curve|heatmap|axis|colormap|bar-chart|scatter|scale-bar"):
+        return "data_mark"
+    if _has_semantic_role(element, ancestors, r"icon|glyph|symbol") or any(
+            a.get("data-series-icon") is not None for a in ancestors):
+        return "icon"
+    if root is not None and is_background(element, root):
+        return "background"
+    if is_edge(element, style, ancestors):
+        return "connector"
+    return "node"
+
+
+def category_key(element, ancestors=()):
+    """Stable explicit category key; generic layout ids/classes are deliberately ignored."""
+    generic = {"node", "step", "stage", "box", "cell", "panel", "module", "block", "unit",
+               "component", "process", "group", "shape", "label", "icon", "asset"}
+    for owner in (element, *reversed(ancestors)):
+        for name in ("data-category", "data-series", "data-group", "data-type", "data-class"):
+            value = owner.get(name)
+            if value and value.strip().lower() not in generic:
+                return value.strip()
+        for token in owner.get("class", "").split():
+            if token.strip().lower() not in generic and re.search(r"category|series|class-|type-|group-", token, re.I):
+                return token.strip()
+    return ""
+
+
+def preserved_semantic_colors(root):
+    colors = set()
+    for element, ancestors, own, style in cascade(root):
+        if not is_visible_row((element, ancestors, own, style)):
+            continue
+        role = semantic_role(element, style, ancestors, root)
+        if role not in {"data_mark", "legend"}:
+            continue
+        for prop in ("fill", "stroke", "stop-color"):
+            value = normalize_color(style.get(prop))
+            if is_color(value):
+                colors.add(value)
+    return colors
 
 
 def is_visible_row(row):
@@ -581,11 +646,12 @@ def svg_info(root, include_font_metrics=True):
             labels.append("".join(element.itertext()))
             text_points.append(element_center(element, ancestors))
         role_text = element_role(element)
-        if tag == "g" and re.search(
-                r"(?:^|[\s_-])(?:node|step|stage|box|cell|panel|module|block|unit|component|process)(?:\d|[\s_-]|$)",
-                role_text):
+        if tag == "g" and (re.search(
+                r"(?:^|[\s_-])(?:node|step|stage|box|cell|module|block|unit|component|process)(?:\d|[\s_-]|$)",
+                role_text) or category_key(element, ancestors)):
             groups.append(element)
-        if is_edge(element, style):
+        role = semantic_role(element, style, ancestors, root)
+        if role == "connector":
             links.append(element)
         elif tag in {"image", "use"}:
             href = element.get("href", element.get(XLINK_HREF, ""))
@@ -594,7 +660,7 @@ def svg_info(root, include_font_metrics=True):
                 continue
             if tag == "image" or href.startswith("#"):
                 nodes.append((element, ancestors))
-        elif tag in SHAPES and not is_background(element, root):
+        elif tag in SHAPES and role == "node" and not is_background(element, root):
             nodes.append((element, ancestors))
     if groups:
         points = []
@@ -858,6 +924,11 @@ def normalize_style(raw_style, reference_info=None, task_text="", warnings=None)
         },
     }
 
+    if isinstance(raw_style, dict):
+        for extra in ("category_colors", "category_palette", "png_scale", "png_width", "png_height"):
+            if extra in raw_style:
+                style[extra] = raw_style[extra]
+
     # Task text hints when no structured palette/font was supplied.
     if task_text:
         hexes = re.findall(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", task_text)
@@ -902,6 +973,12 @@ def paint_svg(root, style, *, icon=False, warnings=None):
     """Materialize CSS and apply the unified palette/typography without moving geometry."""
     rows = list(cascade(root, warnings))
     has_background = False
+    data_paint_servers = set()
+    for element, ancestors, own, effective in rows:
+        if semantic_role(element, effective, ancestors, root) in {"data_mark", "legend"}:
+            for prop in ("fill", "stroke"):
+                for match in URL_RE.finditer(str(effective.get(prop, ""))):
+                    data_paint_servers.add(match.group(1))
     for element, ancestors, own, effective in rows:
         tag = local(element.tag)
         if tag == "style":
@@ -918,16 +995,24 @@ def paint_svg(root, style, *, icon=False, warnings=None):
             if name not in RESET_PROPS:
                 element.set(name, value)
         if tag == "stop":
-            offset = number(element.get("offset"), 0.0)
-            element.set("stop-color", style["accent"] if offset > 0.5 else style["node_fill"])
+            gradient_id = "#" + ancestors[-1].get("id", "") if ancestors else ""
+            if gradient_id in data_paint_servers:
+                element.set("stop-color", effective.get("stop-color", element.get("stop-color", "#000000")))
+            else:
+                offset = number(element.get("offset"), 0.0)
+                element.set("stop-color", style["accent"] if offset > 0.5 else style["node_fill"])
             continue
         if tag not in SHAPES | TEXT:
             continue
         marker = any(local(a.tag) == "marker" for a in ancestors)
-        edge = is_edge(element, effective) or marker
+        role = semantic_role(element, effective, ancestors, root)
+        edge = role == "connector" or marker
         accent_role = bool(re.search(r"accent|highlight|emphasis|primary|key|active|selected", element_role(element)))
+        category = category_key(element, ancestors)
         if tag in TEXT:
             fill = style["text_color"]
+        elif role in {"data_mark", "legend"}:
+            fill = normalize_color(effective.get("fill", "none"))
         elif edge:
             if str(effective.get("fill", "")).strip().lower() in {"none", "transparent"}:
                 fill = "none"
@@ -938,6 +1023,8 @@ def paint_svg(root, style, *, icon=False, warnings=None):
         elif is_background(element, root) and not icon and not any(local(a.tag) in DEFS for a in ancestors):
             fill = style["background"]
             has_background = True
+        elif category and category in style.get("category_colors", {}):
+            fill = style["category_colors"][category]
         elif style.get("node_fill") and not str(style.get("node_fill")).lower() == "none":
             fill = style["accent"] if (icon or accent_role) else style["node_fill"]
         else:
@@ -956,6 +1043,9 @@ def paint_svg(root, style, *, icon=False, warnings=None):
                 element.set("stroke-width", style["stroke_width"])
         elif is_transparent(original_stroke) or width <= 0:
             element.set("stroke", "none")
+        elif role in {"data_mark", "legend"}:
+            element.set("stroke", normalize_color(original_stroke))
+            element.set("stroke-width", effective.get("stroke-width", str(width)))
         else:
             element.set("stroke", style["edge_color"] if edge else style["node_stroke"])
             element.set("stroke-width", style["edge_width"] if edge else style["stroke_width"])
@@ -1029,8 +1119,9 @@ def _prefix_ids(root, prefix):
                 element.set(name, URL_RE.sub(lambda m: m.group(0).replace("#", "#" + prefix) if "#" in m.group(0) else m.group(0), value))
 
 
-def _inline_asset_group(asset, index, bounds, style, warnings=None):
+def _inline_asset_group(asset, index, bounds, style, warnings=None, preserve_aspect="xMidYMid meet"):
     x, y, width, height = bounds
+    preserve_aspect = preserve_aspect or "xMidYMid meet"
     prefix = f"seriesAsset{index}_"
     kind = asset.get("kind", "svg")
     if kind == "image":
@@ -1043,7 +1134,7 @@ def _inline_asset_group(asset, index, bounds, style, warnings=None):
         })
         image = ET.SubElement(g, svg_tag("image"), {
             "x": "0", "y": "0", "width": str(width), "height": str(height),
-            "preserveAspectRatio": "xMidYMid meet", "href": data_uri,
+            "preserveAspectRatio": preserve_aspect, "href": data_uri,
             "{http://www.w3.org/1999/xlink}href": data_uri,
         })
         g.set("transform", f"translate({x:g} {y:g})")
@@ -1061,19 +1152,50 @@ def _inline_asset_group(asset, index, bounds, style, warnings=None):
         if warnings is not None:
             warnings.append(f"Asset {asset['id']} has zero viewBox")
         return None
-    scale = min(width / asset_width, height / asset_height)
-    offset_x = x + (width - scale * asset_width) / 2
-    offset_y = y + (height - scale * asset_height) / 2
-    transform = f"translate({offset_x:g} {offset_y:g}) scale({scale:.10g}) translate({-svg_box(original)[0]:g} {-svg_box(original)[1]:g})"
-    group = ET.Element(svg_tag("g"), {
-        "data-series-icon": asset["id"],
-        "data-source-sha256": asset.get("sha256", ""),
-        "transform": transform,
-    })
+    parts = preserve_aspect.split()
+    alignment = parts[0] if parts and parts[0] != "defer" else "xMidYMid"
+    mode = parts[1] if len(parts) > 1 else (parts[0] if parts and parts[0] in {"meet", "slice"} else "meet")
+    if mode not in {"meet", "slice"}:
+        mode = "meet"
+    if alignment == "none" or mode == "none":
+        scale_x, scale_y = width / asset_width, height / asset_height
+        transform = f"translate({x:g} {y:g}) scale({scale_x:.10g} {scale_y:.10g}) translate({-svg_box(original)[0]:g} {-svg_box(original)[1]:g})"
+        group = ET.Element(svg_tag("g"), {
+            "data-series-icon": asset["id"], "data-source-sha256": asset.get("sha256", ""),
+            "data-preserve-aspect-ratio": "none", "transform": transform,
+        })
+    else:
+        scale = min(width / asset_width, height / asset_height) if mode == "meet" else max(width / asset_width, height / asset_height)
+        align_x = 0.0 if "xMin" in alignment else (1.0 if "xMax" in alignment else 0.5)
+        align_y = 0.0 if "YMin" in alignment else (1.0 if "YMax" in alignment else 0.5)
+        offset_x = x + (width - scale * asset_width) * align_x
+        offset_y = y + (height - scale * asset_height) * align_y
+        if mode == "slice":
+            # A nested viewport clips the overflow produced by slice.
+            group = ET.Element(svg_tag("svg"), {
+                "x": f"{x:g}", "y": f"{y:g}", "width": f"{width:g}", "height": f"{height:g}",
+                "overflow": "hidden", "data-series-icon": asset["id"],
+                "data-source-sha256": asset.get("sha256", ""), "data-preserve-aspect-ratio": preserve_aspect,
+            })
+            offset_x -= x
+            offset_y -= y
+        else:
+            group = ET.Element(svg_tag("g"), {
+                "data-series-icon": asset["id"], "data-source-sha256": asset.get("sha256", ""),
+                "data-preserve-aspect-ratio": preserve_aspect,
+            })
+        transform = f"translate({offset_x:g} {offset_y:g}) scale({scale:.10g}) translate({-svg_box(original)[0]:g} {-svg_box(original)[1]:g})"
+        if group.tag == svg_tag("g"):
+            group.set("transform", transform)
     for attr in ("width", "height", "x", "y", "viewBox", "preserveAspectRatio", "version"):
         original.attrib.pop(attr, None)
     original.tag = svg_tag("g")
-    group.append(original)
+    if group.tag == svg_tag("svg"):
+        inner = ET.SubElement(group, svg_tag("g"), {"transform": transform})
+        inner.append(original)
+    else:
+        group.append(original)
+    group.set("data-placement", f"{x:g},{y:g},{width:g},{height:g}")
     return group
 
 
@@ -1136,7 +1258,8 @@ def embed_assets(root, assets, figure_name, style, terms, warnings=None):
                 x, y, width, height = bounds
                 side = min(width * 0.35, height * 0.35)
                 bounds = (x + (width - side) / 2, y + height * 0.04, side, side)
-            group = _inline_asset_group(asset, len(used), bounds, style, warnings)
+            group = _inline_asset_group(asset, len(used), bounds, style, warnings,
+                                        element.get("preserveAspectRatio", "xMidYMid meet"))
             if group is None:
                 continue
             if tag in {"image", "use"}:
@@ -1255,11 +1378,13 @@ from PyQt5.QtSvg import QSvgRenderer
 app = QGuiApplication(['preview', '-platform', 'offscreen'])
 renderer = QSvgRenderer(sys.argv[1])
 size = renderer.defaultSize()
-if not renderer.isValid() or size.width() <= 0 or size.height() <= 0 or size.width() * size.height() > 80000000:
+zoom = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+if not renderer.isValid() or size.width() <= 0 or size.height() <= 0 or size.width() * size.height() * zoom * zoom > 80000000:
     sys.exit(1)
-image = QImage(size, QImage.Format_ARGB32)
+image = QImage(round(size.width() * zoom), round(size.height() * zoom), QImage.Format_ARGB32)
 image.fill(Qt.transparent)
 painter = QPainter(image)
+painter.scale(zoom, zoom)
 renderer.render(painter)
 painter.end()
 sys.exit(0 if image.save(sys.argv[2]) else 1)
@@ -1270,14 +1395,14 @@ def _pyside_python_code():
     return _qt_python_code().replace("PyQt5", "PySide6")
 
 
-def _svglib_render(svg_path, png_path):
+def _svglib_render(svg_path, png_path, zoom=1.0):
     try:
         from svglib.svglib import svg2rlg
         from reportlab.graphics import renderPM
         drawing = svg2rlg(str(svg_path))
         if drawing is None:
             return False, "svglib returned no drawing"
-        renderPM.drawToFile(drawing, str(png_path), fmt="PNG")
+        renderPM.drawToFile(drawing, str(png_path), fmt="PNG", dpi=96 * zoom)
         return png_path.is_file(), "svglib/reportlab failed"
     except Exception as exc:
         return False, type(exc).__name__ + ": " + str(exc)
@@ -1318,12 +1443,12 @@ def browser_renderers():
     return unique
 
 
-def _browser_render(svg_path, png_path, executable):
+def _browser_render(svg_path, png_path, executable, zoom=1.0):
     root = parse_svg(Path(svg_path).read_bytes())
     _, _, width, height = svg_box(root)
     if width <= 0 or height <= 0:
         return False, "invalid SVG canvas"
-    scale = min(4096 / width, 4096 / height, 1400 / height)
+    scale = min(4096 / width, 4096 / height, 1400 / height) * zoom
     pixel_width = max(1, round(width * scale))
     pixel_height = max(1, round(height * scale))
     with tempfile.TemporaryDirectory(prefix="series-browser-") as tmp:
@@ -1354,9 +1479,10 @@ def _browser_render(svg_path, png_path, executable):
     return True, ""
 
 
-def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
+def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True, scale=1.0):
     """Render an SVG to PNG using an isolated, validated backend. Returns (engine, info, notes)."""
     svg_path, png_path = Path(svg_path), Path(png_path)
+    scale = max(0.1, min(float(scale or 1.0), 8.0))
     png_path.parent.mkdir(parents=True, exist_ok=True)
     notes = []
     candidates = []
@@ -1387,16 +1513,16 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
 
     # 1) cairosvg in a child process for isolation.
     def cairo_action(out):
-        code = ("import cairosvg,sys; cairosvg.svg2png(url=sys.argv[1], write_to=sys.argv[2])")
-        return _run_renderer([sys.executable, "-B", "-c", code, str(svg_path), str(out)], timeout=90)
+        code = ("import cairosvg,sys; cairosvg.svg2png(url=sys.argv[1], write_to=sys.argv[2], scale=float(sys.argv[3]))")
+        return _run_renderer([sys.executable, "-B", "-c", code, str(svg_path), str(out), str(scale)], timeout=90)
     candidates.append(("cairosvg", cairo_action))
 
     # 2) Native CLI renderers.
     for binary, args in (
-        ("rsvg-convert", lambda s, o: [s, "-o", o]),
-        ("resvg", lambda s, o: [s, o]),
-        ("inkscape", lambda s, o: [s, "--export-type=png", "--export-filename=" + o]),
-        ("magick", lambda s, o: [s, o]),
+        ("rsvg-convert", lambda s, o: [s, "--zoom", str(scale), "-o", o]),
+        ("resvg", lambda s, o: [s, "--zoom", str(scale), o]),
+        ("inkscape", lambda s, o: [s, "--export-type=png", "--export-dpi=" + str(96 * scale), "--export-filename=" + o]),
+        ("magick", lambda s, o: ["-density", str(96 * scale), s, o]),
     ):
         exe = shutil.which(binary)
         if exe:
@@ -1404,12 +1530,12 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
     if os.name != "nt":
         exe = shutil.which("convert")
         if exe:
-            candidates.append(("convert", lambda out, exe=exe: _run_renderer([exe, str(svg_path), str(out)], timeout=90)))
+            candidates.append(("convert", lambda out, exe=exe: _run_renderer([exe, "-density", str(96 * scale), str(svg_path), str(out)], timeout=90)))
 
     # 3) Chromium-family browsers render the complete SVG, including text and markers.
     for browser_name, executable in browser_renderers():
         candidates.append((browser_name + "/headless",
-                           lambda out, executable=executable: _browser_render(svg_path, out, executable)))
+                           lambda out, executable=executable: _browser_render(svg_path, out, executable, scale)))
 
     # 4) Qt bindings.
     for module_name, code in (("PyQt5", _qt_python_code()), ("PySide6", _pyside_python_code())):
@@ -1418,7 +1544,7 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
                 import importlib.util
                 if importlib.util.find_spec(module_name):
                     candidates.append((module_name + "/QtSvg",
-                                       lambda out, code=code: _run_renderer([sys.executable, "-B", "-c", code, str(svg_path), str(out)], timeout=90)))
+                                       lambda out, code=code: _run_renderer([sys.executable, "-B", "-c", code, str(svg_path), str(out), str(scale)], timeout=90)))
             except Exception:
                 pass
 
@@ -1426,7 +1552,7 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True):
     try:
         import importlib.util
         if importlib.util.find_spec("svglib") and importlib.util.find_spec("reportlab"):
-            candidates.append(("svglib", lambda out: _svglib_render(svg_path, out)))
+            candidates.append(("svglib", lambda out: _svglib_render(svg_path, out, scale)))
     except Exception:
         pass
 
@@ -1732,6 +1858,130 @@ def raster_wrapper_svg(raster_path: Path, width=None, height=None):
     ET.SubElement(root, svg_tag("image"), {"x": "0", "y": "0", "width": str(int(width)),
                                            "height": str(int(height)), "href": uri})
     return root
+
+
+def inspect_font(requested_family):
+    """Resolve a requested font to an actually installed font when possible."""
+    requested = str(requested_family or "DejaVu Sans").split(",")[0].strip().strip("'\"")
+    report = {"requested": requested, "resolved": requested, "available": None,
+              "substituted": False, "backend": None, "path": None}
+    fc_match = shutil.which("fc-match")
+    if fc_match:
+        try:
+            completed = subprocess.run([fc_match, "-f", "%{family}\n%{file}\n", requested],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
+            if completed.returncode == 0:
+                lines = completed.stdout.decode("utf-8", "replace").splitlines()
+                if lines and lines[0].strip():
+                    resolved = lines[0].split(",")[0].strip()
+                    report.update({"resolved": resolved, "available": key(resolved) == key(requested),
+                                   "substituted": key(resolved) != key(requested), "backend": "fc-match",
+                                   "path": lines[1].strip() if len(lines) > 1 else None})
+                    return report
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        from matplotlib import font_manager
+        try:
+            path = font_manager.findfont(font_manager.FontProperties(family=requested), fallback_to_default=False)
+            report.update({"available": True, "backend": "matplotlib", "path": str(path)})
+            return report
+        except ValueError:
+            fallback = font_manager.findfont(font_manager.FontProperties(family="DejaVu Sans"))
+            report.update({"resolved": "DejaVu Sans", "available": False, "substituted": True,
+                           "backend": "matplotlib", "path": str(fallback)})
+            return report
+    except Exception:
+        pass
+    if os.name == "nt":
+        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        common = {"arial": "arial.ttf", "times new roman": "times.ttf", "courier new": "cour.ttf",
+                  "calibri": "calibri.ttf", "segoe ui": "segoeui.ttf"}
+        candidate = fonts_dir / common.get(requested.lower(), "")
+        if candidate.is_file():
+            report.update({"available": True, "backend": "windows-fonts", "path": str(candidate)})
+            return report
+        if (fonts_dir / "arial.ttf").is_file():
+            report.update({"resolved": "Arial", "available": False, "substituted": True,
+                           "backend": "windows-fonts", "path": str(fonts_dir / "arial.ttf")})
+    return report
+
+
+def text_layout_warnings(root, font_report=None):
+    """Conservative canvas/node overflow and text overlap checks after font normalization."""
+    font_report = font_report or {}
+    try:
+        from PIL import ImageFont
+    except ImportError:
+        ImageFont = None
+    font_path = font_report.get("path")
+    x0, y0, canvas_width, canvas_height = svg_box(root)
+    warnings, text_boxes, asset_boxes = [], [], []
+    all_rows = list(cascade(root))
+    rows = [row for row in all_rows if is_visible_row(row)]
+    for element, ancestors, own, style in all_rows:
+        placement = element.get("data-placement")
+        if element.get("data-series-icon") and placement:
+            values = [number(value) for value in placement.split(",")]
+            if len(values) == 4:
+                asset_boxes.append(tuple(values))
+        elif local(element.tag) in {"image", "use"}:
+            href = element.get("href", element.get(XLINK_HREF, ""))
+            if href and not href.startswith("data:"):
+                asset_boxes.append(_bounds(element, root, ancestors))
+
+    def intersection(left, right):
+        ax, ay, aw, ah = left
+        bx, by, bw, bh = right
+        return max(0.0, min(ax + aw, bx + bw) - max(ax, bx)) * max(0.0, min(ay + ah, by + bh) - max(ay, by))
+
+    for element, ancestors, own, style in rows:
+        if local(element.tag) != "text":
+            continue
+        text = "".join(element.itertext()).strip()
+        if not text:
+            continue
+        size = max(1.0, number(style.get("font-size"), 16.0))
+        width = len(text) * size * 0.56
+        if ImageFont and font_path and Path(font_path).is_file():
+            try:
+                font = ImageFont.truetype(font_path, max(1, round(size * 4)))
+                width = font.getlength(text) / 4
+            except Exception:
+                pass
+        x = number(element.get("x"), 0.0)
+        y = number(element.get("y"), 0.0)
+        anchor = str(style.get("text-anchor", "start")).lower()
+        left = x - width / 2 if anchor == "middle" else (x - width if anchor == "end" else x)
+        box = (left, y - size, width, size * 1.25)
+        label = text[:40]
+        transformed = bool(element.get("transform") or any(a.get("transform") for a in ancestors))
+        if not transformed:
+            text_boxes.append((box, label))
+        if left < x0 - 0.5 or left + width > x0 + canvas_width + 0.5 or y < y0 - 0.5 or y > y0 + canvas_height + 0.5:
+            warnings.append(f"Text outside canvas: {label}")
+        for ancestor in reversed(ancestors):
+            if local(ancestor.tag) != "g" or not (
+                    re.search(r"node|step|stage|box|cell|panel|module", element_role(ancestor)) or category_key(ancestor)):
+                continue
+            rect = next((child for child in ancestor if local(child.tag) == "rect"), None)
+            if rect is None:
+                continue
+            rect_width = number(rect.get("width"), 0.0)
+            if rect_width > 0 and width > rect_width * 1.08:
+                warnings.append(f"Text may overflow node ({width:.1f} > {rect_width:.1f}): {label}")
+            break
+        if not transformed:
+            for asset_box in asset_boxes:
+                if intersection(box, asset_box) > 0.03 * width * size:
+                    warnings.append(f"Text overlaps asset icon: {label}")
+                    break
+    for index, (left, left_label) in enumerate(text_boxes):
+        for right, right_label in text_boxes[index + 1:]:
+            area = intersection(left, right)
+            if area > 0.08 * min(left[2] * left[3], right[2] * right[3]):
+                warnings.append(f"Text overlap: {left_label} / {right_label}")
+    return list(dict.fromkeys(warnings))[:30]
 
 
 def style_lock_prompt(style, labels_by_figure=None, extra_rules=None):
