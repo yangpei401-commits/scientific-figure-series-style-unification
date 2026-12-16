@@ -87,10 +87,21 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output 
 
 1. 从 `resources.image_tools` 选择 resolved 工具并直接调用宿主图像生成/编辑工具；没有真实 CLI 时不要生成 command-file。
 2. 把原图作为 `source`、参考图作为 `style_reference`、确定性基线作为 `deterministic_baseline`，每个素材作为独立 `asset` 附件。内联 SVG/data URI 先物化到 `/app/work/model_inputs` 并核对 MIME 与 SHA-256；工具不接受 SVG 时先真实渲染。
-3. 首张图验收后，将其作为后续图的附加风格参考；所有图仍使用同一冻结风格配置，不逐图重新推断。
-4. 候选只写 `/app/work/model_candidates/<candidate_output>`，不得直接覆盖最终图。
+3. 质量最高的已验收图可由代理显式选作后续图的附加风格参考；所有图仍使用同一冻结风格配置，不逐图重新推断。
+4. 候选只写 `/app/work/model_candidates/<job_id>/<call_id>.<ext>`，每次重试使用新路径，不得覆盖历史候选或最终图。
 5. 每次记录工具、实际模型、请求 ID（若返回）、时间、耗时、附件、提示词摘要、候选与最终路径及 SHA-256。同步更新 `/app/work/image_generation_request_ledger.json`。
-6. 模型 SVG 使用语义/拓扑审计，允许普通节点外形受控重绘；确定性转换仍使用严格几何签名。位图内部科学内容必须依靠全分辨率视觉复核。
+6. 模型 SVG 使用语义/拓扑审计，序列化 ID 和 XML 顺序可以变化，但科学对象、类别绑定、标签、显式端点和规范化连线几何不能变化；确定性转换仍使用严格几何签名。
+7. 模型返回 PNG 时，保留 PNG 及哈希，用 `vector_reconstruction.py` 从原图科学几何和确定性矢量基线派生可编辑 SVG；可选 recipe 只能改视觉样式。禁止用位图包装代替可编辑 SVG。
+
+原生调用前后分别执行以下命令；`begin` 返回的 `request_index` 用于 finish。账本按持久化墙钟时间跨进程计算 900 秒，不能通过重启重置：
+
+```bash
+python3 /skills/weekly-skill/scripts/native_generation_ledger.py begin \
+  --ledger /app/work/image_generation_request_ledger.json --job-id <job_id>
+python3 /skills/weekly-skill/scripts/native_generation_ledger.py finish \
+  --ledger /app/work/image_generation_request_ledger.json \
+  --request-index <request_index> --status completed
+```
 
 ### 显式 CLI 路径
 
@@ -103,7 +114,7 @@ python3 /skills/weekly-skill/scripts/run_image_generation_jobs.py /input /app/ou
   --work-dir /app/work --max-requests 64 --total-seconds 900
 ```
 
-适配器检查空输出、未改变输出、错误文件、位图尺寸、SVG 语义、候选预览和摘要，逐次保存记录并支持 resume。完成自动检查后状态为 `AUTO_CHECKED/AWAITING_VISUAL_REVIEW`，不是最终成功。
+适配器检查空输出、未改变输出、错误文件、目标位图尺寸、SVG 语义、真实候选预览和摘要，逐次原子保存记录并支持 resume。工具失败写 `CALL_FAILED`，候选自动检查失败写 `AUTO_REJECTED` 并移入 `/app/work/rejected_candidates/<call_id>` 供诊断。完成自动检查后状态为 `AUTO_CHECKED/AWAITING_VISUAL_REVIEW`，不是最终成功。
 
 ## Step 4 — 全分辨率视觉复核
 
@@ -115,7 +126,18 @@ python3 /skills/weekly-skill/scripts/run_image_generation_jobs.py /input /app/ou
 - `style_consistent`：与冻结风格及已验收系列图一致；
 - `layout_clear`：无新增遮挡、裁切、溢出或不可读文字。
 
-`false`、字符串 `"false"`、缺字段、空字典均拒绝。有精确素材数量时，`asset_reviews[]` 必须逐项记录 `asset_id`、`expected_count`、`observed_count` 和 `confirmed:true`。失败时写 `VISUAL_REJECTED`，将具体原因用于下一次定向重试。
+`false`、字符串 `"false"`、缺字段、空字典均拒绝。有精确素材数量时，`asset_reviews[]` 必须逐项记录 `asset_id`、非负整数 `expected_count/observed_count` 和 `confirmed:true`；重复或未知资产项也拒绝。失败时写 `VISUAL_REJECTED`，将具体原因用于下一次定向重试。
+
+实际看图后，把观察写入 `/app/work/visual_review.json`，用统一命令更新状态，不手工清除重试字段：
+
+```bash
+python3 /skills/weekly-skill/scripts/review_image_generation.py \
+  --record /app/work/image_generation_record.json \
+  --jobs /app/output/image_generation_jobs.json \
+  --job-id <job_id> --call-id <call_id> --review /app/work/visual_review.json
+```
+
+若该候选质量适合作为后续风格锚点，再加 `--propagate-style-reference --candidate-root /app/work/model_candidates`。拒绝后重试生成新 `call_id` 和新候选；旧视觉拒绝记录不会阻塞最终接受调用。
 
 ## Step 5 — 提升候选、导出与独立审计
 
@@ -126,7 +148,7 @@ python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /in
   --comparison-sheet-out /app/work/series_comparison_sheet.png
 ```
 
-`build-result` 只有在 `job_id + call_id + candidate_output + final_output + sha256 + visual_review` 全部匹配时才提升候选，随后从最终 SVG 渲染 PNG、重算哈希和契约字段，并执行两次审计。状态依次为 `VISUALLY_ACCEPTED → FINAL_EXPORTED → AUDITED`；只有 `image_generation.status=completed`、契约无占位且 `audit_report.json.errors=[]` 时才可成功。
+`build-result` 只有在 `job_id + call_id + candidate_output + final_output + sha256 + visual_review` 全部匹配时才提升当前接受候选，随后从最终 SVG 真实渲染 PNG、重算哈希和契约字段，并执行两次审计。没有 SVG 光栅化器时，可使用同一接受调用的模型 PNG 作为有哈希出处的预览；近似几何回退不能通过。状态依次为 `VISUALLY_ACCEPTED → FINAL_EXPORTED → AUDITED`；只有 `image_generation.status=completed`、契约无占位且 `audit_report.json.errors=[]` 时才可成功。
 
 独立审计包括：
 
