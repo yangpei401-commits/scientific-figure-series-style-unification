@@ -20,6 +20,54 @@ CONFIG_SUFFIXES = {".json", ".yaml", ".yml", ".toml"}
 TEXT_SUFFIXES = {".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml"}
 
 
+def normalize_output_path(value):
+    """Return a safe, relative POSIX output path.
+
+    Only the contract root /app/output is accepted as an absolute path.  In
+    particular, do not use lstrip("./") here: it corrupts dotfiles and can
+    accidentally turn traversal-like names into apparently safe paths.
+    """
+    if not isinstance(value, str):
+        raise ValueError("Output path must be a string")
+    raw = value.strip().strip("`'\"")
+    if not raw:
+        raise ValueError("Output path is empty")
+    raw = raw.replace("\\", "/")
+    # Detect absolute/drive/UNC forms before collapsing repeated separators.
+    if re.match(r"^[A-Za-z]:", raw):
+        raise ValueError("Absolute or drive-relative output path is not allowed: " + value)
+    if raw.startswith("/app/output/"):
+        raw = raw[len("/app/output/"):]
+    elif raw.startswith("/"):
+        raise ValueError("Absolute output path outside /app/output is not allowed: " + value)
+    raw = re.sub(r"/{2,}", "/", raw)
+    while raw.startswith("./"):
+        raw = raw[2:]
+    if raw.startswith("output/"):
+        raw = raw[len("output/"):]
+    if not raw or raw == ".":
+        raise ValueError("Output path does not name a file: " + value)
+    if any(part == ".." for part in raw.split("/")):
+        raise ValueError("Parent traversal is not allowed in output path: " + value)
+    if "\x00" in raw:
+        raise ValueError("NUL is not allowed in output path")
+    return raw
+
+
+def _path_identity(path):
+    text = str(Path(path).resolve())
+    return text.casefold() if os.name == "nt" else text
+
+
+def _relative_source_identity(path, base, explicit_id=""):
+    """Build a display/result identity without cross-drive relpath failures."""
+    try:
+        return Path(os.path.relpath(Path(path), Path(base))).as_posix()
+    except ValueError:
+        explicit = str(explicit_id or "").strip()
+        return explicit or Path(path).as_posix()
+
+
 def _deep_merge(left, right):
     if isinstance(left, dict) and isinstance(right, dict):
         out = dict(left)
@@ -55,16 +103,22 @@ def _flatten_mapping(obj):
 
 
 def read_yaml_like(path: Path):
-    """Use PyYAML when present; otherwise parse simple maps/lists safely."""
+    """Use PyYAML when present; otherwise parse a deliberately small subset.
+
+    The fallback accepts nested mappings, scalar lists and inline scalar lists.
+    It rejects unsupported YAML instead of silently dropping lines or changing
+    the shape of the input.
+    """
     if not path or not Path(path).is_file():
         return None
-    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
-    if Path(path).suffix.lower() == ".json":
+    path = Path(path)
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    if path.suffix.lower() == ".json":
         try:
             return json.loads(text)
         except ValueError:
             return None
-    if Path(path).suffix.lower() == ".toml":
+    if path.suffix.lower() == ".toml":
         try:
             import tomllib  # Python 3.11+
             return tomllib.loads(text)
@@ -72,40 +126,135 @@ def read_yaml_like(path: Path):
             return None
     try:
         import yaml  # type: ignore
-        data = yaml.safe_load(text)
-        if data is not None:
-            return data
-    except Exception:
-        pass
-    # Minimal deterministic parser for flat mappings and string lists.
-    root = {}
-    stack = [(-1, root)]
-    for raw_line in text.splitlines():
-        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            return yaml.safe_load(text)
+        except Exception as exc:
+            raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
+
+    def without_comment(value):
+        quote = None
+        escaped = False
+        for index, char in enumerate(value):
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\" and quote == '"':
+                escaped = True
+                continue
+            if char in "'\"":
+                if quote == char:
+                    quote = None
+                elif quote is None:
+                    quote = char
+            elif char == "#" and quote is None and (index == 0 or value[index - 1].isspace()):
+                return value[:index].rstrip()
+        return value.strip()
+
+    def split_inline(value):
+        parts, start, quote, escaped = [], 0, None, False
+        for index, char in enumerate(value):
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote == '"':
+                escaped = True
+            elif char in "'\"":
+                if quote == char:
+                    quote = None
+                elif quote is None:
+                    quote = char
+            elif char == "," and quote is None:
+                parts.append(value[start:index])
+                start = index + 1
+        if quote is not None:
+            raise ValueError(f"Unsupported unterminated quote in {path}")
+        parts.append(value[start:])
+        return parts
+
+    def scalar(value):
+        value = without_comment(value.strip())
+        if not value:
+            return ""
+        if value.startswith("{") or value.startswith(("&", "*", "!")):
+            raise ValueError(f"Unsupported YAML flow mapping/anchor/tag in {path}: {value}")
+        if value.startswith("|") or value.startswith(">"):
+            raise ValueError(f"Unsupported YAML block scalar in {path}")
+        if value.startswith("[") or value.endswith("]"):
+            if not (value.startswith("[") and value.endswith("]")):
+                raise ValueError(f"Malformed inline YAML list in {path}: {value}")
+            body = value[1:-1].strip()
+            return [scalar(part) for part in split_inline(body) if part.strip()] if body else []
+        if value.startswith('"'):
+            try:
+                return json.loads(value)
+            except ValueError as exc:
+                raise ValueError(f"Invalid quoted YAML scalar in {path}: {value}") from exc
+        if value.startswith("'"):
+            if len(value) < 2 or not value.endswith("'"):
+                raise ValueError(f"Invalid quoted YAML scalar in {path}: {value}")
+            return value[1:-1].replace("''", "'")
+        lowered = value.casefold()
+        if lowered in {"true", "false"}:
+            return lowered == "true"
+        if lowered in {"null", "~"}:
+            return None
+        if re.fullmatch(r"[-+]?\d+", value):
+            return int(value)
+        if re.fullmatch(r"[-+]?(?:\d+\.\d*|\d*\.\d+)(?:e[-+]?\d+)?", value, re.I):
+            return float(value)
+        return value
+
+    meaningful = []
+    for line_number, raw_line in enumerate(text.splitlines(), 1):
+        if "\t" in raw_line[:len(raw_line) - len(raw_line.lstrip())]:
+            raise ValueError(f"Unsupported tab indentation in {path}:{line_number}")
+        if not raw_line.strip() or raw_line.lstrip().startswith("#") or raw_line.strip() in {"---", "..."}:
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
-        line = raw_line.strip()
+        meaningful.append((indent, raw_line.strip(), line_number))
+    if not meaningful:
+        return None
+    root = [] if meaningful[0][1] == "-" or meaningful[0][1].startswith("- ") else {}
+    stack = [(-1, root)]
+    for index, (indent, line, line_number) in enumerate(meaningful):
         while stack and indent <= stack[-1][0]:
             stack.pop()
+        if not stack:
+            raise ValueError(f"Invalid YAML indentation in {path}:{line_number}")
         parent = stack[-1][1]
-        if line.startswith("- "):
-            item = line[2:].strip().strip("'\"")
-            if isinstance(parent, list):
-                parent.append(item)
+        if line == "-" or line.startswith("- "):
+            if not isinstance(parent, list):
+                raise ValueError(f"Unexpected YAML list item in {path}:{line_number}")
+            item = line[1:].strip()
+            if not item:
+                raise ValueError(f"Unsupported nested YAML list item in {path}:{line_number}")
+            if re.match(r"^[^:'\"]+\s*:\s*", item):
+                raise ValueError(f"Unsupported YAML mapping inside list in {path}:{line_number}; install PyYAML")
+            parent.append(scalar(item))
             continue
+        if not isinstance(parent, dict):
+            raise ValueError(f"Unexpected YAML mapping entry in {path}:{line_number}")
         field, sep, value = line.partition(":")
         if not sep:
-            continue
+            raise ValueError(f"Unsupported YAML syntax in {path}:{line_number}: {line}")
         field = field.strip().strip("'\"")
+        if not field or field in {"<<", "?"}:
+            raise ValueError(f"Unsupported YAML mapping key in {path}:{line_number}")
+        if field in parent:
+            raise ValueError(f"Duplicate YAML key {field!r} in {path}:{line_number}")
         value = value.strip()
-        if not value:
-            child = {}
-            parent[field] = child
+        if value:
+            parent[field] = scalar(value)
+            continue
+        child = None
+        if index + 1 < len(meaningful) and meaningful[index + 1][0] > indent:
+            next_line = meaningful[index + 1][1]
+            child = [] if next_line == "-" or next_line.startswith("- ") else {}
+        parent[field] = child
+        if isinstance(child, (dict, list)):
             stack.append((indent, child))
-        elif value.startswith("[") and value.endswith("]"):
-            parent[field] = [v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()]
-        else:
-            parent[field] = value.strip("'\"")
     return root
 
 
@@ -115,7 +264,9 @@ def find_case_file(base: Path, case_arg=None):
         p = Path(case_arg)
         if not p.is_absolute():
             p = base / p
-        candidates.append(p)
+        if not p.is_file():
+            raise ValueError(f"Explicit case JSON not found: {p}")
+        return p.resolve()
     candidates.extend([
         base / "case.json",
         base / "input" / "case.json",
@@ -154,108 +305,169 @@ def scan_files(base: Path, output: Path | None = None):
 
 
 def collect_required_files(contract):
+    """Collect paths only from explicit output/delivery declarations."""
     found = []
+    suffixes = IMAGE_SUFFIXES | {".json", ".csv", ".tsv", ".yaml", ".yml", ".txt", ".md", ".tex", ".html"}
+
     def add(value):
         if not isinstance(value, str):
             return
         raw = value.strip().strip("`'\"")
         if not raw or any(ch in raw for ch in "*?{}") or "\n" in raw:
             return
-        if raw.startswith(("/app/output/", "output/")):
-            raw = raw.split("/output/", 1)[-1] if raw.startswith("/app/output/") else raw[len("output/"):]
-        raw = raw.lstrip("./")
-        if Path(raw).suffix.lower() in {".svg", ".png", ".jpg", ".jpeg", ".webp", ".json", ".csv",
-                                         ".tsv", ".yaml", ".yml", ".txt", ".md", ".tex", ".html"}:
-            if raw not in found:
-                found.append(raw)
-    file_keys = {
-        "path", "file", "filename", "files", "requiredfiles", "requiredoutputs", "outputs",
-        "outputfiles", "deliverables", "artifacts", "artifactsrequired", "requiredartifacts",
-        "requireddeliverables", "resultfiles", "expectedfiles", "expectedoutputs", "outputpaths",
-        "paths", "filelist", "name", "output", "target", "outputpath",
+        if Path(raw.replace("\\", "/")).suffix.lower() not in suffixes:
+            return
+        raw = normalize_output_path(raw)
+        if raw not in found:
+            found.append(raw)
+
+    delivery_keys = {
+        "files", "requiredfiles", "requiredoutputs", "outputs", "outputfiles", "deliverables",
+        "artifacts", "artifactsrequired", "requiredartifacts", "requireddeliverables", "resultfiles",
+        "expectedfiles", "expectedoutputs", "outputpaths", "paths", "filelist",
     }
-    def visit(obj, parent_key=""):
+    direct_file_keys = {"path", "file", "filename", "output", "target", "outputpath"}
+    descriptor_file_keys = direct_file_keys | {"name", "path", "paths"}
+    # None of these are delivery contexts.  In particular, a schema example or
+    # pattern that happens to end in .svg/.png is not a promised output.
+    skip_keys = {
+        "default", "defaults", "example", "examples", "const", "enum", "pattern", "patternproperties",
+        "defs", "$defs", "definitions", "properties", "items", "additionalproperties", "unevaluatedproperties",
+        "schema", "jsonschema", "resultschema", "resultjsonschema", "outputschema", "$schema",
+        "allof", "anyof", "oneof", "not", "if", "then", "else", "dependent schemas", "dependentschemas",
+    }
+
+    def visit(obj, delivery=False, parent_key=""):
         if isinstance(obj, str):
-            if key(parent_key) in file_keys or Path(obj).suffix.lower() in {".svg", ".png", ".json", ".csv", ".yaml", ".yml"}:
+            if delivery or key(parent_key) in direct_file_keys:
                 add(obj)
-        elif isinstance(obj, list):
+            return
+        if isinstance(obj, list):
             for item in obj:
-                visit(item, parent_key)
-        elif isinstance(obj, dict):
-            if obj.get("required") is False or obj.get("optional") is True:
-                # Still inspect nested required structures, but not this optional item.
-                return
-            for k, v in obj.items():
-                nk = key(k)
-                if isinstance(k, str) and Path(k).suffix.lower() in {".svg", ".png", ".json", ".csv", ".yaml", ".yml"}:
-                    add(k)
-                if nk in file_keys or isinstance(v, (dict, list)):
-                    visit(v, k)
-                elif isinstance(v, str):
-                    add(v)
-    visit(contract)
+                visit(item, delivery, parent_key)
+            return
+        if not isinstance(obj, dict):
+            return
+        if obj.get("required") is False or obj.get("optional") is True:
+            return
+        for child_key, value in obj.items():
+            normalized = key(child_key)
+            if normalized in skip_keys:
+                continue
+            child_delivery = delivery or normalized in delivery_keys
+            if delivery and isinstance(child_key, str) and Path(child_key).suffix.lower() in suffixes:
+                add(child_key)
+            if normalized in direct_file_keys or (delivery and normalized in descriptor_file_keys):
+                if isinstance(value, str):
+                    add(value)
+                else:
+                    visit(value, True, child_key)
+            elif child_delivery or delivery:
+                visit(value, child_delivery, child_key)
+            elif isinstance(value, (dict, list)):
+                # Search wrappers for a later explicit delivery key, without
+                # treating arbitrary strings in those wrappers as filenames.
+                visit(value, False, child_key)
+
+    visit(contract, isinstance(contract, list))
     return found
 
 
+def collect_result_schemas(contract):
+    """Return root result schemas, never property/items/$defs subschemas."""
+    if not isinstance(contract, dict):
+        return []
+    schema_keys = {"resultschema", "resultjsonschema", "schema", "jsonschema", "outputschema"}
+    schema_markers = {"$schema", "$ref", "type", "properties", "allOf", "oneOf", "anyOf", "required"}
+    skip_keys = {"properties", "items", "$defs", "defs", "definitions", "additionalproperties",
+                 "unevaluatedproperties", "patternproperties", "dependentschemas"}
+    schemas = []
+
+    def add(schema):
+        if isinstance(schema, dict):
+            schemas.append(schema)
+
+    # A schema passed directly is one root schema; do not recurse into it.
+    if any(marker in contract for marker in schema_markers) and not any(
+            key(k) in {"requiredfiles", "requiredoutputs", "deliverables", "outputfiles"} for k in contract):
+        add(contract)
+    else:
+        def visit(obj):
+            if isinstance(obj, dict):
+                for child_key, value in obj.items():
+                    normalized = key(child_key)
+                    if normalized in schema_keys:
+                        add(value)
+                        continue
+                    if normalized in {key(name) for name in skip_keys}:
+                        continue
+                    if isinstance(value, (dict, list)):
+                        visit(value)
+            elif isinstance(obj, list):
+                for item in obj:
+                    visit(item)
+        visit(contract)
+
+    seen = set()
+    out = []
+    for schema in schemas:
+        try:
+            marker = json.dumps(schema, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            marker = repr(schema)
+        if marker not in seen:
+            seen.add(marker)
+            out.append(schema)
+    return out
+
+
 def collect_required_fields(contract):
+    """Collect root result required fields, including root allOf branches."""
     fields = []
+
     def add(name):
         if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", name.strip()):
             name = name.strip()
             if "." not in name and name not in fields:
                 fields.append(name)
-    def visit(obj, parent_key=""):
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                nk = key(k)
-                if nk in {"requiredfields", "requiredkeys", "requiredresultkeys", "requiredjsonkeys",
-                          "resultrequiredfields", "requiredresultfields", "resultjsonrequiredfields",
-                          "resultjsonrequiredkeys", "resultrequired", "required"}:
-                    if isinstance(v, list):
-                        for item in v:
-                            if isinstance(item, str):
-                                add(item)
-                    elif isinstance(v, dict):
-                        for item in v:
-                            if v.get(item) is not False:
-                                add(item)
-                if nk == "properties" and isinstance(v, dict):
-                    for item in v:
-                        add(item)
-                if isinstance(v, (dict, list)):
-                    visit(v, k)
-        elif isinstance(obj, list):
-            for item in obj:
-                visit(item, parent_key)
-    visit(contract)
-    return fields
 
+    def root_required(schema):
+        if not isinstance(schema, dict):
+            return
+        required = schema.get("required")
+        if isinstance(required, list):
+            for item in required:
+                add(item)
+        # allOf contributes constraints at the same instance level.  Deliberately
+        # do not recurse through properties/items/$defs or other nested schemas.
+        branches = schema.get("allOf")
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict):
+                    root_required(branch)
 
-def collect_result_schemas(contract):
-    schemas = []
-    def visit(obj):
-        if isinstance(obj, dict):
-            if any(k in obj for k in ("properties", "$schema", "allOf", "oneOf", "anyOf")) and (
-                    "type" in obj or "properties" in obj or "$schema" in obj):
-                schemas.append(obj)
-            for k, v in obj.items():
-                if key(k) in {"resultschema", "resultjsonschema", "schema", "jsonschema"} and isinstance(v, dict):
-                    schemas.append(v)
-                if isinstance(v, (dict, list)):
-                    visit(v)
-        elif isinstance(obj, list):
-            for item in obj:
-                visit(item)
-    visit(contract)
-    # Deduplicate by stable serialization.
-    seen = set()
-    out = []
+    schemas = collect_result_schemas(contract)
     for schema in schemas:
-        marker = json.dumps(schema, sort_keys=True, ensure_ascii=False)
-        if marker not in seen:
-            seen.add(marker)
-            out.append(schema)
-    return out
+        root_required(schema)
+    if schemas or not isinstance(contract, dict):
+        return fields
+
+    # Backward-compatible, root-only declarative lists for contracts that do
+    # not embed a JSON Schema.  Generic/nested 'required' lists are excluded.
+    legacy_keys = {"requiredfields", "requiredkeys", "requiredresultkeys", "requiredjsonkeys",
+                   "resultrequiredfields", "requiredresultfields", "resultjsonrequiredfields",
+                   "resultjsonrequiredkeys", "resultrequired"}
+    for child_key, value in contract.items():
+        if key(child_key) not in legacy_keys:
+            continue
+        if isinstance(value, list):
+            for item in value:
+                add(item)
+        elif isinstance(value, dict):
+            for item, enabled in value.items():
+                if enabled is not False:
+                    add(item)
+    return fields
 
 
 def extract_style_raw(case, base, files, style_arg=None):
@@ -584,6 +796,82 @@ def collect_asset_entries(obj, base, case_dir, files, warnings, errors, default_
     return records
 
 
+def collect_asset_usage_entries(obj, default_id=""):
+    """Parse usage/count/scope declarations without resolving or reading files."""
+    records = []
+
+    def count_value(raw):
+        value = _get_any(raw, "count quantity occurrences uses required_count min_count")
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return int(value)
+        if isinstance(value, str) and re.fullmatch(r"\d+", value.strip()):
+            return int(value.strip())
+        return None
+
+    def add(raw, default_name=""):
+        if isinstance(raw, str):
+            raw = {"id": raw}
+        elif isinstance(raw, (int, float)) and not isinstance(raw, bool) and default_name:
+            raw = {"id": default_name, "count": raw}
+        if not isinstance(raw, dict):
+            return
+        asset_id = _get_any(raw, "id key name asset_id icon_id concept label title")
+        path_hint = _get_any(raw, "file path svg_path asset_path icon_path src source filename")
+        if (not isinstance(asset_id, str) or not asset_id.strip()) and path_hint:
+            asset_id = Path(str(path_hint)).stem
+        if not isinstance(asset_id, str) or not asset_id.strip():
+            asset_id = default_name
+        if not str(asset_id).strip():
+            return
+        asset_id = str(asset_id).strip()
+        aliases = [asset_id]
+        for name in ("aliases", "labels", "keywords", "terms", "targets", "node_ids", "match_labels",
+                     "applies_to", "used_for", "synonyms"):
+            value = _get_any(raw, name)
+            if isinstance(value, str):
+                aliases.append(value)
+            elif isinstance(value, list):
+                aliases.extend(str(item) for item in value if isinstance(item, (str, int, float)))
+        scope = []
+        for name in ("series", "series_scope", "figure", "figures", "diagram", "diagrams", "panel", "panels",
+                     "target_figure", "target_figures", "applies_to_figures", "used_in", "in_figures"):
+            value = _get_any(raw, name)
+            if isinstance(value, (list, tuple)):
+                scope.extend(str(item) for item in value)
+            elif isinstance(value, dict):
+                scope.extend(str(item) for item in value)
+            elif isinstance(value, (str, int, float)) and str(value).strip():
+                scope.append(str(value))
+        records.append({
+            "id": asset_id,
+            "aliases": list(dict.fromkeys(item.strip() for item in aliases if item.strip())),
+            "required": not (raw.get("required") is False or raw.get("optional") is True),
+            "series_scope": list(dict.fromkeys(item for item in scope if item.strip())),
+            "count": count_value(raw),
+            "file": "", "source_file": "", "kind": "svg", "source_svg": None, "data_uri": None,
+            "sha256": "", "reusable": False, "usage_only": True,
+        })
+
+    if isinstance(obj, list):
+        for item in obj:
+            records.extend(collect_asset_usage_entries(item, default_id))
+    elif isinstance(obj, dict):
+        descriptor = _get_any(obj, "id key name asset_id icon_id count quantity occurrences uses required_count min_count")
+        if descriptor is not None:
+            add(obj, default_id)
+        else:
+            for child_key, value in obj.items():
+                if key(child_key) in {"assetusage", "assetrequirements", "assetcounts", "requiredassets", "assets", "items"}:
+                    records.extend(collect_asset_usage_entries(value, default_id))
+                elif isinstance(value, (dict, list, str, int, float)):
+                    add(value, str(child_key))
+    elif isinstance(obj, str):
+        add(obj, default_id)
+    return records
+
+
 def merge_assets(records, extra):
     by_id = {r["id"]: dict(r) for r in records}
     order = [r["id"] for r in records]
@@ -592,8 +880,17 @@ def merge_assets(records, extra):
         if aid in by_id:
             base = by_id[aid]
             aliases = list(dict.fromkeys(base.get("aliases", []) + record.get("aliases", [])))
-            base.update({k: v for k, v in record.items() if v not in (None, "", [])})
+            scopes = list(dict.fromkeys(base.get("series_scope", []) + record.get("series_scope", [])))
+            old_count = base.get("count")
+            new_count = record.get("count")
+            base.update({k: v for k, v in record.items()
+                         if k not in {"aliases", "series_scope", "count"} and v not in (None, "", [])})
             base["aliases"] = aliases
+            base["series_scope"] = scopes
+            # Counts are exact per-figure constraints, not additive quantities.
+            # A usage declaration supplies/overrides the descriptor's count.
+            base["count"] = new_count if new_count is not None else old_count
+            base["required"] = bool(base.get("required", True) or record.get("required", False))
             if record.get("source_svg"):
                 base["source_svg"] = record["source_svg"]
                 base["kind"] = "svg"
@@ -705,7 +1002,7 @@ def collect_terms(case, base, files, warnings, terms_arg=None):
     if terms_arg:
         merge(terms_arg, "argument")
     for p in files:
-        if p.suffix.lower() in {".csv", ".tsv", ".json"} and re.search(r"(term|terminolog|glossar|rename|synonym)", p.name, re.I):
+        if p.suffix.lower() in {".csv", ".tsv", ".json", ".yaml", ".yml"} and re.search(r"(term|terminolog|glossar|rename|synonym)", p.name, re.I):
             data = load_terms(p)
             if data:
                 terms.update(data)
@@ -773,10 +1070,14 @@ def collect_contract(case, base, files, task_text, warnings):
 def extract_figure_specs(case, base, files, assets, warnings):
     specs = []
     seen_paths = set()
-    def add_spec(raw, default_name=""):
+    unresolved = []
+    explicit_declared = False
+    def add_spec(raw, default_name="", explicit=False):
         if isinstance(raw, str):
             raw = {"path": raw, "name": default_name or Path(raw).stem}
         if not isinstance(raw, dict):
+            if explicit:
+                unresolved.append(str(raw))
             return
         path_value = _get_any(raw, "path file source input input_file input_path source_file source_path "
                                    "src svg png image filename name figure_file image_file svg_file png_file")
@@ -792,6 +1093,8 @@ def extract_figure_specs(case, base, files, assets, warnings):
                     if resolved:
                         break
         if not resolved or resolved.suffix.lower() not in IMAGE_SUFFIXES:
+            if explicit:
+                unresolved.append(str(path_value or raw.get("id") or default_name))
             return
         if resolved in seen_paths:
             return
@@ -799,6 +1102,7 @@ def extract_figure_specs(case, base, files, assets, warnings):
         spec = {"id": _get_any(raw, "id key figure_id panel_id name title") or default_name or resolved.stem,
                 "name": _get_any(raw, "name title id key figure_id") or resolved.stem,
                 "source": str(resolved), "source_name": resolved.name, "stem": resolved.stem,
+                "source_id": _relative_source_identity(resolved, base, default_name),
                 "kind": "svg" if resolved.suffix.lower() == ".svg" else "raster",
                 "spec": raw}
         for out_key in ("output", "output_file", "output_path", "output_svg", "output_svg_file",
@@ -823,6 +1127,11 @@ def extract_figure_specs(case, base, files, assets, warnings):
                     v = value.strip()
                     if v.lower().endswith(".png"):
                         spec["output_png"] = v
+        if spec["kind"] == "svg" and "output_png" not in spec:
+            for out_key in ("output", "output_file", "target", "target_file", "output_path", "unified_file"):
+                value = _get_any(raw, out_key)
+                if isinstance(value, str) and value.strip().lower().endswith(".png"):
+                    spec["output_png"] = value.strip()
         listed_assets = _get_any(raw, "assets asset_ids asset_names icons materials required_assets use_assets objects")
         if isinstance(listed_assets, list):
             spec["assets"] = [str(v) for v in listed_assets]
@@ -835,22 +1144,27 @@ def extract_figure_specs(case, base, files, assets, warnings):
             if nk in {"figures", "figurelist", "figurespecs", "series", "serieslist", "images", "imagelist",
                       "panels", "diagrams", "figuresseries", "inputfigures", "figurefiles", "sources",
                       "inputs", "newfigure", "replacementfigure", "replacementfigures", "newfigures"}:
+                explicit_declared = True
                 if isinstance(v, list):
                     for idx, item in enumerate(v):
-                        add_spec(item, f"figure_{idx + 1}")
+                        add_spec(item, f"figure_{idx + 1}", explicit=True)
                 elif isinstance(v, dict):
                     if _get_any(v, "path file source input input_file input_path filename"):
-                        add_spec(v, k)
+                        add_spec(v, k, explicit=True)
                     else:
                         for item_key, item in v.items():
                             if isinstance(item, str) and item.lower().endswith(tuple(IMAGE_SUFFIXES)):
-                                add_spec({"path": item, "id": item_key}, item_key)
+                                add_spec({"path": item, "id": item_key}, item_key, explicit=True)
                             else:
-                                add_spec(item, item_key)
+                                add_spec(item, item_key, explicit=True)
                 elif isinstance(v, str):
-                    add_spec({"path": v}, k)
+                    add_spec({"path": v}, k, explicit=True)
+    if unresolved:
+        raise ValueError("Explicit figure inputs could not be resolved: " + "; ".join(unresolved))
+    if explicit_declared and not specs:
+        raise ValueError("Explicit figure declaration produced no figures")
     if specs:
-        return specs
+        return _finalize_figure_identities(specs, base)
     # No explicit figure list: infer figure files by folder/name and exclusion rules.
     asset_paths = {Path(r["source_file"]).resolve() for r in assets if r.get("source_file")}
     asset_ids = {key(r["id"]) for r in assets} | {key(Path(r.get("file", "")).stem) for r in assets}
@@ -885,6 +1199,25 @@ def extract_figure_specs(case, base, files, assets, warnings):
         add_spec({"path": str(p), "id": p.stem, "name": p.stem}, p.stem)
         if specs:
             specs[-1]["order"] = idx
+    return _finalize_figure_identities(specs, base)
+
+
+def _finalize_figure_identities(specs, base):
+    counts = {}
+    for spec in specs:
+        counts[spec["source_name"].casefold()] = counts.get(spec["source_name"].casefold(), 0) + 1
+    used_ids = set()
+    for spec in specs:
+        spec.setdefault("source_id", _relative_source_identity(spec["source"], base, spec.get("id", "")))
+        if counts[spec["source_name"].casefold()] > 1:
+            spec["source_name"] = spec["source_id"]
+        candidate = str(spec.get("id") or Path(spec["source_id"]).with_suffix("").as_posix())
+        if candidate.casefold() in used_ids:
+            candidate = Path(spec["source_id"]).with_suffix("").as_posix()
+        if candidate.casefold() in used_ids:
+            raise ValueError("Duplicate figure identity: " + candidate)
+        spec["id"] = candidate
+        used_ids.add(candidate.casefold())
     return specs
 
 
@@ -895,7 +1228,13 @@ def plan_outputs(figures, contract, base, output, warnings):
     # Exclude likely input references from contract lists if they point into /input.
     figures = sorted(figures, key=lambda s: s.get("order", 0) if "order" in s else 0)
     svg_figures = [f for f in figures if f["kind"] == "svg"]
+    raster_figures = [f for f in figures if f["kind"] != "svg"]
     used_svg, used_png = set(), set()
+    svg_index = 0
+    raster_index = 0
+    def output_identity(name):
+        normalized = normalize_output_path(name)
+        return normalized.casefold() if os.name == "nt" else normalized
     plan = {}
     for idx, fig in enumerate(figures):
         source = Path(fig["source"])
@@ -909,8 +1248,8 @@ def plan_outputs(figures, contract, base, output, warnings):
                 chosen = [p for p in chosen if p not in used_svg]
                 if len(chosen) == 1:
                     svg_name = chosen[0]
-                elif len(required_svg) == len(svg_figures) and idx < len(required_svg):
-                    svg_name = required_svg[idx]
+                elif len(required_svg) == len(svg_figures) and svg_index < len(required_svg):
+                    svg_name = required_svg[svg_index]
             if not svg_name:
                 svg_name = safe_stem(source.stem) + ".svg"
             if not png_name:
@@ -918,22 +1257,23 @@ def plan_outputs(figures, contract, base, output, warnings):
                 png_candidates = [p for p in png_candidates if p not in used_png]
                 if len(png_candidates) == 1:
                     png_name = png_candidates[0]
-                elif len(required_png) == len(svg_figures) and idx < len(required_png):
+                elif len(required_png) == len(figures) and idx < len(required_png):
                     png_name = required_png[idx]
+                elif len(required_png) == len(svg_figures) and svg_index < len(required_png):
+                    png_name = required_png[svg_index]
                 else:
                     png_name = str(Path(svg_name).with_suffix(".png"))
+            svg_name = normalize_output_path(svg_name)
+            png_name = normalize_output_path(png_name)
+            if output_identity(svg_name) in used_svg or output_identity(png_name) in used_png:
+                raise ValueError(f"Output path collision for {source}: {svg_name}, {png_name}")
             svg_path = inside(output, svg_name)
             png_path = inside(output, png_name)
-            # Avoid duplicate outputs if two sources share a stem.
-            if svg_name in used_svg:
-                alt = f"{safe_stem(source.stem)}_{idx + 1}.svg"
-                warnings.append(f"Duplicate output name {svg_name}; using {alt}")
-                svg_name, png_name = alt, str(Path(alt).with_suffix(".png"))
-                svg_path, png_path = inside(output, svg_name), inside(output, png_name)
-            used_svg.add(svg_name)
-            used_png.add(png_name)
+            used_svg.add(output_identity(svg_name))
+            used_png.add(output_identity(png_name))
             plan[fig["source"]] = {"svg": svg_name, "png": png_name, "kind": "svg",
                                    "svg_path": str(svg_path), "png_path": str(png_path)}
+            svg_index += 1
         else:
             if not png_name:
                 direct = [p for p in required_png if key(Path(p).stem) == key(source.stem)]
@@ -941,6 +1281,8 @@ def plan_outputs(figures, contract, base, output, warnings):
                     png_name = direct[0]
                 elif len(required_png) == len(figures) and idx < len(required_png):
                     png_name = required_png[idx]
+                elif not svg_figures and len(required_png) == len(raster_figures) and raster_index < len(required_png):
+                    png_name = required_png[raster_index]
                 else:
                     png_name = safe_stem(source.stem) + ".png"
             # A contract may ask for an editable SVG even for raster inputs: provide a self-contained wrapper.
@@ -950,17 +1292,21 @@ def plan_outputs(figures, contract, base, output, warnings):
                     svg_name = direct_svg[0]
                 elif len(required_svg) == len(figures) and idx < len(required_svg):
                     svg_name = required_svg[idx]
-            if png_name in used_png:
-                alt = f"{safe_stem(source.stem)}_{idx + 1}.png"
-                warnings.append(f"Duplicate output name {png_name}; using {alt}")
-                png_name = alt
-            used_png.add(png_name)
+                elif not svg_figures and len(required_svg) == len(raster_figures) and raster_index < len(required_svg):
+                    svg_name = required_svg[raster_index]
+            png_name = normalize_output_path(png_name)
+            if svg_name:
+                svg_name = normalize_output_path(svg_name)
+            if output_identity(png_name) in used_png or (svg_name and output_identity(svg_name) in used_svg):
+                raise ValueError(f"Output path collision for {source}: {svg_name}, {png_name}")
+            used_png.add(output_identity(png_name))
             entry = {"png": png_name, "png_path": str(inside(output, png_name)), "kind": "raster"}
             if svg_name:
                 entry["svg"] = svg_name
                 entry["svg_path"] = str(inside(output, svg_name))
-                used_svg.add(svg_name)
+                used_svg.add(output_identity(svg_name))
             plan[fig["source"]] = entry
+            raster_index += 1
     return plan
 
 
@@ -1085,8 +1431,16 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
     warnings = []
     files = scan_files(base, output)
     case_path = find_case_file(base, case_arg)
-    case = read_json(case_path, {}) if case_path else {}
-    if not isinstance(case, dict):
+    if case_path:
+        try:
+            case = json.loads(case_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Invalid explicit case JSON {case_path}: {exc}") from exc
+        if not isinstance(case, dict):
+            raise ValueError("Explicit case JSON must contain an object")
+        if not str(case.get("case_id", "")).strip():
+            raise ValueError("Explicit case JSON requires a non-empty case_id")
+    else:
         case = {}
     task_text = find_task_text(base)
     case_dir = case_path.parent if case_path else base
@@ -1107,7 +1461,12 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
         style.setdefault("typography", {})["font_family"] = font_report["resolved"]
         warnings.append(f"Requested font {font_report['requested']} unavailable; using {font_report['resolved']}")
     elif font_report.get("backend"):
+        font_report["verification"] = "verified"
         style["font_resolution"] = {k: v for k, v in font_report.items() if k != "path"}
+    else:
+        font_report["verification"] = "unavailable"
+        style["font_resolution"] = {k: v for k, v in font_report.items() if k != "path"}
+        warnings.append("Font availability unverified: no supported font-resolution backend")
     asset_errors = []
     assets, asset_sources = collect_assets(case, base, case_dir, files, warnings, asset_errors, assets_arg)
     # After figures are known, merge case figure-level asset requirements into scopes.
@@ -1178,15 +1537,22 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
                     "stem": p.stem, "kind": "svg" if p.suffix.lower() == ".svg" else "raster",
                     "spec": {}}
             figures.append(spec)
+        figures = _finalize_figure_identities(figures, base)
         plan = plan_outputs(figures, contract, base, output or (base / "output"), warnings)
         for fig in figures:
             entry = plan.get(fig["source"], {})
             fig["output_svg"] = entry.get("svg")
             fig["output_png"] = entry.get("png")
+    if not figures:
+        raise ValueError("No input figures could be resolved")
+    if asset_errors:
+        raise ValueError("Required asset errors: " + "; ".join(asset_errors))
     required_files = collect_required_files(contract)
     required_fields = collect_required_fields(contract)
     result_schemas = collect_result_schemas(contract)
     resources = inspect_resources(base, case, task_text)
+    from model_workflow import discover_resources
+    resources.update(discover_resources(base))
     return {
         "base": str(base),
         "case_path": str(case_path) if case_path else None,
@@ -1210,6 +1576,7 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
         "figures": figures,
         "plan": plan,
         "resources": resources,
+        "require_image_generation": os.environ.get("SERIES_DETERMINISTIC_TEST") != "1",
         "warnings": list(dict.fromkeys(warnings)),
     }
 
@@ -1219,7 +1586,7 @@ def context_report(ctx):
         "case_id": ctx["case"].get("case_id") if isinstance(ctx["case"], dict) else None,
         "case_file": ctx["case_path"],
         "figures": [{
-            "source": f["source_name"], "kind": f["kind"],
+            "source": f["source_name"], "source_id": f.get("source_id"), "id": f.get("id"), "kind": f["kind"],
             "output_svg": f.get("output_svg"), "output_png": f.get("output_png"),
         } for f in ctx["figures"]],
         "style": ctx["style"],
