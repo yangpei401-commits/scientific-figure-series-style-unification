@@ -394,22 +394,22 @@ def stylesheet_rules(root, warnings=None):
             props = split_declarations(block)
             if not props:
                 continue
+            if any("var(" in value for value in props.values()):
+                raise ValueError("CSS var() cannot be safely materialized for scientific SVG")
             for selector in group.split(","):
                 selector = selector.strip()
                 if not selector or selector.startswith("@"):
                     continue
                 parts = selector_parts(selector)
                 if parts is None:
-                    if warnings is not None:
-                        warnings.append("Skipped unsupported CSS selector: " + selector)
-                    continue
+                    raise ValueError("Unsupported CSS selector cannot be safely materialized: " + selector)
                 # CSS specificity is the sum across all compounds in a complex selector.
                 weight = tuple(sum(compound[1][i] for compound in parts[0]) for i in range(3))
                 rules.append((weight, counter, parts, props))
                 counter += 1
         remainder = re.sub(r"[^{}]+\{[^{}]*\}", "", css).strip()
-        if remainder and warnings is not None:
-            warnings.append("Skipped unsupported stylesheet content")
+        if remainder:
+            raise ValueError("Unsupported stylesheet content cannot be safely materialized")
     rules.sort(key=lambda item: (item[0], item[1]))
     return rules
 
@@ -433,7 +433,10 @@ def cascade(root, warnings=None):
         for _, _, parts, props in rules:
             if selector_matches(element, ancestors, parts):
                 apply(props)
-        apply(split_declarations(element.get("style", "")))
+        inline_props = split_declarations(element.get("style", ""))
+        if any("var(" in value for value in inline_props.values()):
+            raise ValueError("Inline CSS var() cannot be safely materialized for scientific SVG")
+        apply(inline_props)
         own.update(important)
         effective = dict(inherited)
         effective.update({k: v for k, v in own.items() if v != "inherit"})
@@ -442,7 +445,6 @@ def cascade(root, warnings=None):
                 effective[prop] = effective.get("color", "black")
         yield element, ancestors, own, effective
         if (str(effective.get("display", "inline")).lower() == "none" or
-                str(effective.get("visibility", "visible")).lower() in {"hidden", "collapse"} or
                 number(effective.get("opacity"), 1.0) <= 0):
             return
         child_inherited = {k: effective.get(k, DEFAULTS.get(k, "initial")) for k in INHERITED if k in effective}
@@ -460,26 +462,26 @@ def svg_box(root):
 
 
 def element_center(element, ancestors):
-    x = number(element.get("cx", element.get("x"))) + number(element.get("width")) / 2
-    y = number(element.get("cy", element.get("y"))) + number(element.get("height")) / 2
-    for node in reversed([*ancestors, element]):
-        transform = node.get("transform", "")
-        for op, raw in reversed(re.findall(r"(\w+)\(([^)]*)\)", transform)):
-            args = list(map(float, re.findall(NUM_RE, raw)))
-            if not args:
-                continue
-            if op == "translate":
-                x, y = x + args[0], y + (args[1] if len(args) > 1 else 0.0)
-            elif op == "scale":
-                x, y = x * args[0], y * args[-1]
-            elif op == "matrix" and len(args) >= 6:
-                x, y = args[0] * x + args[2] * y + args[4], args[1] * x + args[3] * y + args[5]
-            elif op == "rotate":
-                angle = math.radians(args[0])
-                cos_v, sin_v = math.cos(angle), math.sin(angle)
-                u, v = (args[1], args[2]) if len(args) >= 3 else (0.0, 0.0)
-                x, y = u + cos_v * (x - u) - sin_v * (y - v), v + sin_v * (x - u) + cos_v * (y - v)
-    return x, y
+    tag = local(element.tag)
+    points = []
+    if tag == "path":
+        points = [point for subpath in _flatten_path(element.get("d", "")) for point in subpath]
+    elif tag in {"polyline", "polygon"}:
+        values = [float(v) for v in re.findall(NUM_RE, element.get("points", ""))]
+        points = list(zip(values[::2], values[1::2]))
+    elif tag == "line":
+        points = [(number(element.get("x1")), number(element.get("y1"))),
+                  (number(element.get("x2")), number(element.get("y2")))]
+    if points:
+        x = (min(point[0] for point in points) + max(point[0] for point in points)) / 2
+        y = (min(point[1] for point in points) + max(point[1] for point in points)) / 2
+    else:
+        x = number(element.get("cx", element.get("x"))) + number(element.get("width")) / 2
+        y = number(element.get("cy", element.get("y"))) + number(element.get("height")) / 2
+    matrix = _identity_matrix()
+    for node in [*ancestors, element]:
+        matrix = _matrix_mul(matrix, _transform_matrix(node.get("transform", "")))
+    return _apply_matrix(matrix, x, y)
 
 
 def element_role(element) -> str:
@@ -508,7 +510,8 @@ def _role_text(element, ancestors=()):
 
 
 def _has_semantic_role(element, ancestors, pattern):
-    return bool(re.search(pattern, _role_text(element, ancestors), re.I))
+    bounded = r"(?<![A-Za-z0-9])(?:" + pattern + r")(?![A-Za-z0-9])"
+    return bool(re.search(bounded, _role_text(element, ancestors), re.I))
 
 
 def is_edge(element, style, ancestors=()) -> bool:
@@ -516,7 +519,7 @@ def is_edge(element, style, ancestors=()) -> bool:
     tag = local(element.tag)
     if tag not in {"line", "polyline", "path", "polygon"}:
         return False
-    if re.search(r"edge|link|connector|arrow|relation|flow", _role_text(element, ancestors), re.I):
+    if _has_semantic_role(element, ancestors, r"edge|link|connector|arrow|relation|flow"):
         return True
     if any(element.get(name) for name in ("marker-end", "marker-start", "marker-mid")):
         return True
@@ -587,6 +590,7 @@ def preserved_semantic_colors(root):
 def is_visible_row(row):
     element, ancestors, _, style = row
     chain = [*ancestors, element]
+    visibility = "visible"
     for node in chain:
         if local(node.tag) in DEFS:
             return False
@@ -594,17 +598,15 @@ def is_visible_row(row):
             return False
         if node.get("display", "").lower() == "none":
             return False
-        if node.get("visibility", "").lower() in {"hidden", "collapse"}:
-            return False
         node_style = split_declarations(node.get("style", ""))
         if node_style.get("display", "").lower() == "none":
             return False
-        if node_style.get("visibility", "").lower() in {"hidden", "collapse"}:
-            return False
+        visibility = node_style.get("visibility", node.get("visibility", visibility)).lower()
         op = node_style.get("opacity", node.get("opacity", "1"))
         if number(op, 1.0) <= 0:
             return False
-    return style.get("display", "inline") != "none" and style.get("visibility", "visible") not in {"hidden", "collapse"}
+    return (style.get("display", "inline") != "none" and
+            style.get("visibility", visibility) not in {"hidden", "collapse"} and visibility not in {"hidden", "collapse"})
 
 
 def _numeric_values(values):
@@ -623,6 +625,7 @@ def svg_info(root, include_font_metrics=True):
                     if not any(local(a.tag) in DEFS for a in p)]
     nodes, groups, labels, links, points, text_points = [], [], [], [], [], []
     colors, fonts, sizes, widths = set(), set(), set(), set()
+    role_styles = {}
     for element, ancestors, own, style in visible:
         tag = local(element.tag)
         if tag in SHAPES or tag in TEXT or tag == "stop":
@@ -646,11 +649,24 @@ def svg_info(root, include_font_metrics=True):
             labels.append("".join(element.itertext()))
             text_points.append(element_center(element, ancestors))
         role_text = element_role(element)
-        if tag == "g" and (re.search(
+        role = semantic_role(element, style, ancestors, root)
+        if tag == "text":
+            text_role = "title" if re.search(r"title|heading|header|caption|标题|题名", role_text) else "body"
+            key_name = "text:" + text_role
+            record = {"font-family": style.get("font-family"), "font-size": style.get("font-size"),
+                      "font-weight": style.get("font-weight"), "fill": normalize_color(style.get("fill"))}
+            role_styles.setdefault(key_name, set()).add(json.dumps(record, sort_keys=True, ensure_ascii=False))
+        elif tag in SHAPES and role in {"node", "connector", "background"}:
+            category = category_key(element, ancestors) or "default"
+            accent = "accent" if re.search(r"accent|highlight|emphasis|primary|active|selected", role_text) else "normal"
+            key_name = f"{role}:{category}:{accent}"
+            record = {"fill": normalize_color(style.get("fill")), "stroke": normalize_color(style.get("stroke")),
+                      "stroke-width": style.get("stroke-width")}
+            role_styles.setdefault(key_name, set()).add(json.dumps(record, sort_keys=True, ensure_ascii=False))
+        if tag == "g" and role not in {"data_mark", "legend"} and not any(group in ancestors for group in groups) and (re.search(
                 r"(?:^|[\s_-])(?:node|step|stage|box|cell|module|block|unit|component|process)(?:\d|[\s_-]|$)",
                 role_text) or category_key(element, ancestors)):
             groups.append(element)
-        role = semantic_role(element, style, ancestors, root)
         if role == "connector":
             links.append(element)
         elif tag in {"image", "use"}:
@@ -659,7 +675,8 @@ def svg_info(root, include_font_metrics=True):
                 # External <image>/<use> is an asset placeholder until embedded.
                 continue
             if tag == "image" or href.startswith("#"):
-                nodes.append((element, ancestors))
+                if role == "node":
+                    nodes.append((element, ancestors))
         elif tag in SHAPES and role == "node" and not is_background(element, root):
             nodes.append((element, ancestors))
     if groups:
@@ -688,6 +705,7 @@ def svg_info(root, include_font_metrics=True):
         "font_families": sorted(fonts),
         "font_sizes": sorted(sizes, key=lambda v: (number(v), v)),
         "stroke_widths": sorted(widths, key=lambda v: (number(v), v)),
+        "role_styles": [{"key": name, "values": sorted(values)} for name, values in sorted(role_styles.items())],
     }
 
 
@@ -722,8 +740,25 @@ def load_terms(path_or_obj):
     if path.suffix.lower() == ".json":
         try:
             return load_terms(json.loads(text))
-        except ValueError:
-            return {}
+        except ValueError as exc:
+            raise ValueError("Invalid terminology JSON: " + str(exc)) from exc
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        try:
+            import yaml
+        except ImportError:
+            result = {}
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("-") or ":" not in line:
+                    raise ValueError("YAML terminology requires PyYAML for non-flat mappings")
+                old, new = line.split(":", 1)
+                old, new = old.strip().strip("'\""), new.strip().strip("'\"")
+                if old and new:
+                    result[old] = new
+            return result
+        return load_terms(yaml.safe_load(text))
     delimiter = max((",", ";", "\t"), key=text.splitlines()[0].count if text.splitlines() else ",", )
     rows = []
     import csv
@@ -785,32 +820,43 @@ def replace_terms(root, terms):
         if local(label.tag) not in {"text", "title", "desc"}:
             continue
         values = [(e, a) for e, a in slots(label) if getattr(e, a)]
-        joined = "".join(getattr(e, a) for e, a in values)
-        matches = list(replacer.pattern.finditer(joined))
-        if not matches:
-            continue
-        for match in reversed(matches):
-            start, end = match.span()
-            replacement = terms[match.group(0)]
-            spans = []
-            position = 0
-            for index, (element, attr) in enumerate(values):
-                part = getattr(element, attr)
-                overlap_start = max(start, position)
-                overlap_end = min(end, position + len(part))
-                if overlap_start < overlap_end:
-                    spans.append((index, overlap_start - position, overlap_end - position))
-                position += len(part)
-            if not spans:
-                continue
-            first_index, first_left, first_right = spans[0]
-            first_element, first_attr = values[first_index]
-            first_part = getattr(first_element, first_attr)
-            setattr(first_element, first_attr, first_part[:first_left] + replacement + first_part[first_right:])
-            for index, left, right in spans[1:]:
-                element, attr = values[index]
-                part = getattr(element, attr)
-                setattr(element, attr, part[:left] + part[right:])
+        segments = []
+        for value in values:
+            element, attr = value
+            independent = (local(element.tag) == "textpath" or
+                           (element is not label and attr == "text" and
+                            (any(element.get(name) is not None for name in ("x", "y", "rotate")) or
+                             abs(number(element.get("dx"), 0.0)) > 0.01 or
+                             abs(number(element.get("dy"), 0.0)) > 0.01)))
+            if independent or not segments:
+                segments.append([value])
+            else:
+                segments[-1].append(value)
+        for segment in segments:
+            joined = "".join(getattr(e, a) for e, a in segment)
+            matches = list(replacer.pattern.finditer(joined))
+            for match in reversed(matches):
+                start, end = match.span()
+                replacement = terms[match.group(0)]
+                spans = []
+                position = 0
+                for index, (element, attr) in enumerate(segment):
+                    part = getattr(element, attr)
+                    overlap_start = max(start, position)
+                    overlap_end = min(end, position + len(part))
+                    if overlap_start < overlap_end:
+                        spans.append((index, overlap_start - position, overlap_end - position))
+                    position += len(part)
+                if not spans:
+                    continue
+                first_index, first_left, first_right = spans[0]
+                first_element, first_attr = segment[first_index]
+                first_part = getattr(first_element, first_attr)
+                setattr(first_element, first_attr, first_part[:first_left] + replacement + first_part[first_right:])
+                for index, left, right in spans[1:]:
+                    element, attr = segment[index]
+                    part = getattr(element, attr)
+                    setattr(element, attr, part[:left] + part[right:])
 
 
 def flatten_fields(obj, prefix=""):
@@ -972,13 +1018,32 @@ def svg_tag(name):
 def paint_svg(root, style, *, icon=False, warnings=None):
     """Materialize CSS and apply the unified palette/typography without moving geometry."""
     rows = list(cascade(root, warnings))
+    effective_by_element = {element: effective for element, ancestors, own, effective in rows}
     has_background = False
-    data_paint_servers = set()
+    data_definitions = set()
     for element, ancestors, own, effective in rows:
         if semantic_role(element, effective, ancestors, root) in {"data_mark", "legend"}:
-            for prop in ("fill", "stroke"):
+            for prop in ("fill", "stroke", "marker-start", "marker-mid", "marker-end", "clip-path", "mask"):
                 for match in URL_RE.finditer(str(effective.get(prop, ""))):
-                    data_paint_servers.add(match.group(1))
+                    data_definitions.add(match.group(1).lstrip("#"))
+            href = element.get("href", element.get(XLINK_HREF, ""))
+            if href.startswith("#"):
+                data_definitions.add(href[1:])
+    # Include definitions nested below a protected symbol/pattern/marker.
+    for _ in range(len(data_definitions) + 1):
+        before_count = len(data_definitions)
+        for element in root.iter():
+            if element.get("id") not in data_definitions:
+                continue
+            for descendant in element.iter():
+                for value in descendant.attrib.values():
+                    for match in URL_RE.finditer(str(value)):
+                        data_definitions.add(match.group(1).lstrip("#"))
+                href = descendant.get("href", descendant.get(XLINK_HREF, ""))
+                if href.startswith("#"):
+                    data_definitions.add(href[1:])
+        if len(data_definitions) == before_count:
+            break
     for element, ancestors, own, effective in rows:
         tag = local(element.tag)
         if tag == "style":
@@ -995,8 +1060,7 @@ def paint_svg(root, style, *, icon=False, warnings=None):
             if name not in RESET_PROPS:
                 element.set(name, value)
         if tag == "stop":
-            gradient_id = "#" + ancestors[-1].get("id", "") if ancestors else ""
-            if gradient_id in data_paint_servers:
+            if any(ancestor.get("id") in data_definitions for ancestor in ancestors):
                 element.set("stop-color", effective.get("stop-color", element.get("stop-color", "#000000")))
             else:
                 offset = number(element.get("offset"), 0.0)
@@ -1004,8 +1068,9 @@ def paint_svg(root, style, *, icon=False, warnings=None):
             continue
         if tag not in SHAPES | TEXT:
             continue
-        marker = any(local(a.tag) == "marker" for a in ancestors)
-        role = semantic_role(element, effective, ancestors, root)
+        protected_definition = any(ancestor.get("id") in data_definitions for ancestor in ancestors)
+        marker = any(local(a.tag) == "marker" for a in ancestors) and not protected_definition
+        role = "data_mark" if protected_definition else semantic_role(element, effective, ancestors, root)
         edge = role == "connector" or marker
         accent_role = bool(re.search(r"accent|highlight|emphasis|primary|key|active|selected", element_role(element)))
         category = category_key(element, ancestors)
@@ -1018,7 +1083,7 @@ def paint_svg(root, style, *, icon=False, warnings=None):
                 fill = "none"
             else:
                 fill = style["edge_color"]
-        elif element.get("fill", "").strip().lower() in {"none", "transparent"}:
+        elif effective.get("fill", "").strip().lower() in {"none", "transparent"}:
             fill = "none"
         elif is_background(element, root) and not icon and not any(local(a.tag) in DEFS for a in ancestors):
             fill = style["background"]
@@ -1051,10 +1116,20 @@ def paint_svg(root, style, *, icon=False, warnings=None):
             element.set("stroke-width", style["edge_width"] if edge else style["stroke_width"])
         if tag in TEXT:
             role_text = element_role(element)
-            title = bool(re.search(r"title|heading|header|caption", role_text)) or bool(
-                any(re.search(r"title|heading|header", element_role(a)) for a in ancestors))
+            title = bool(re.search(r"title|heading|header|caption|标题|题名", role_text)) or bool(
+                any(re.search(r"title|heading|header|标题|题名", element_role(a)) for a in ancestors))
             element.set("font-family", style["font_family"])
-            element.set("font-size", style["title_size"] if title and style.get("title_size") else style["font_size"])
+            base_size = style["title_size"] if title and style.get("title_size") else style["font_size"]
+            if tag == "tspan" and ancestors:
+                parent_effective = effective_by_element.get(ancestors[-1], {})
+                original_parent = number(parent_effective.get("font-size"), number(base_size, 16.0))
+                original_child = number(effective.get("font-size"), original_parent)
+                is_script = bool(element.get("baseline-shift") or effective.get("baseline-shift")) or str(effective.get("font-size", "")).strip().endswith("%")
+                if is_script and original_parent > 0 and original_child > 0:
+                    ratio = original_child / original_parent
+                    base_size = str(number(base_size, 16.0) * ratio)
+                    element.set("data-font-scale", f"{ratio:.10g}")
+            element.set("font-size", str(base_size))
             if style.get("font_weight"):
                 element.set("font-weight", style["font_weight"])
             elif effective.get("font-weight"):
@@ -1070,6 +1145,16 @@ def paint_svg(root, style, *, icon=False, warnings=None):
     return root
 
 
+def _transformed_box(box, transform):
+    x, y, width, height = box
+    matrix = _transform_matrix(transform)
+    points = [_apply_matrix(matrix, px, py) for px, py in
+              ((x, y), (x + width, y), (x + width, y + height), (x, y + height))]
+    left = min(point[0] for point in points)
+    top = min(point[1] for point in points)
+    return left, top, max(point[0] for point in points) - left, max(point[1] for point in points) - top
+
+
 def _bounds(element, root, ancestors):
     tag = local(element.tag)
     x = number(element.get("x", element.get("data-x", 0)))
@@ -1082,20 +1167,44 @@ def _bounds(element, root, ancestors):
         x = number(element.get("cx"), 0.0) - radius_x
         y = number(element.get("cy"), 0.0) - radius_y
         width, height = 2 * radius_x, 2 * radius_y
+    elif tag == "path":
+        points = [point for subpath in _flatten_path(element.get("d", "")) for point in subpath]
+        if points:
+            x = min(point[0] for point in points)
+            y = min(point[1] for point in points)
+            width = max(point[0] for point in points) - x
+            height = max(point[1] for point in points) - y
+    elif tag in {"polyline", "polygon"}:
+        values = [float(v) for v in re.findall(NUM_RE, element.get("points", ""))]
+        points = list(zip(values[::2], values[1::2]))
+        if points:
+            x = min(point[0] for point in points)
+            y = min(point[1] for point in points)
+            width = max(point[0] for point in points) - x
+            height = max(point[1] for point in points) - y
+    elif tag == "line":
+        points = [(number(element.get("x1")), number(element.get("y1"))),
+                  (number(element.get("x2")), number(element.get("y2")))]
+        x = min(point[0] for point in points)
+        y = min(point[1] for point in points)
+        width = abs(points[1][0] - points[0][0])
+        height = abs(points[1][1] - points[0][1])
     elif tag == "text":
         size = number(element.get("font-size"), 16.0)
-        width = width or size * 1.25
+        text = "".join(element.itertext())
+        width = width or max(size * 0.6, len(text) * size * 0.6)
         height = height or size * 1.25
-        x = x - width / 2
-        y = y - size - height / 2
+        anchor = element.get("text-anchor", "start")
+        x = x - width / 2 if anchor == "middle" else (x - width if anchor == "end" else x)
+        y = y - size
     elif tag == "use" and not width:
         width, height = 24.0, 24.0
     if width <= 0 or height <= 0:
-        # Try the element's children for <g> containers.
         child_boxes = []
         for child in element:
-            if local(child.tag) in SHAPES:
-                child_boxes.append(_bounds(child, root, ancestors + [element]))
+            if local(child.tag) in SHAPES | TEXT | {"g", "svg"}:
+                child_box = _bounds(child, root, [])
+                child_boxes.append(_transformed_box(child_box, child.get("transform", "")))
         if child_boxes:
             x = min(b[0] for b in child_boxes)
             y = min(b[1] for b in child_boxes)
@@ -1187,9 +1296,18 @@ def _inline_asset_group(asset, index, bounds, style, warnings=None, preserve_asp
         transform = f"translate({offset_x:g} {offset_y:g}) scale({scale:.10g}) translate({-svg_box(original)[0]:g} {-svg_box(original)[1]:g})"
         if group.tag == svg_tag("g"):
             group.set("transform", transform)
-    for attr in ("width", "height", "x", "y", "viewBox", "preserveAspectRatio", "version"):
-        original.attrib.pop(attr, None)
-    original.tag = svg_tag("g")
+    original_viewbox = original.get("viewBox") or f"0 0 {asset_width:g} {asset_height:g}"
+    original_aspect = original.get("preserveAspectRatio")
+    original.tag = svg_tag("svg")
+    original.set("x", "0")
+    original.set("y", "0")
+    original.set("width", f"{asset_width:g}")
+    original.set("height", f"{asset_height:g}")
+    original.set("viewBox", original_viewbox)
+    if original_aspect:
+        original.set("preserveAspectRatio", original_aspect)
+    else:
+        original.attrib.pop("preserveAspectRatio", None)
     if group.tag == svg_tag("svg"):
         inner = ET.SubElement(group, svg_tag("g"), {"transform": transform})
         inner.append(original)
@@ -1237,12 +1355,15 @@ def embed_assets(root, assets, figure_name, style, terms, warnings=None):
             if tag == "text":
                 label = key("".join(element.itertext()))
                 if aliases.intersection(name_keys) or any(
-                        alias == label or (len(alias) >= 3 and alias in label) for alias in aliases):
+                        alias == label or (len(alias) >= 4 and re.search(
+                            r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", label)) for alias in aliases):
                     label_places.append((element, ancestors))
             elif tag in {"image", "use", "g", "rect", "circle", "ellipse"} and not is_background(element, root):
                 if aliases.intersection(name_keys):
                     (places if tag in {"image", "use"} else placeholders).append((element, ancestors))
-        if not places:
+        if places:
+            places = places + placeholders
+        else:
             places = placeholders or label_places
         limit = asset.get("count")
         if isinstance(limit, int) and limit >= 0:
@@ -1273,7 +1394,7 @@ def embed_assets(root, assets, figure_name, style, terms, warnings=None):
                 parent.insert(list(parent).index(element), group)
                 parent.remove(element)
             else:
-                if element.get("transform") and tag not in {"g", "text"}:
+                if element.get("transform"):
                     group.set("transform", element.get("transform") + " " + group.get("transform", ""))
                 if tag in {"g", "text"}:
                     parent.append(group)
@@ -1358,6 +1479,42 @@ def png_info(path: Path):
     except ImportError:
         info["limitations"] = ["Pillow unavailable; blank/pixel checks skipped"]
     return info
+
+
+def image_info(path):
+    """Return raster metadata without assuming that every input is PNG."""
+    path = Path(path)
+    if path.suffix.lower() == ".png":
+        return png_info(path)
+    try:
+        from PIL import Image
+        from collections import Counter
+        with Image.open(path) as source:
+            rgba = source.convert("RGBA")
+            small = rgba.copy()
+            small.thumbnail((128, 128))
+            return {"width": source.width, "height": source.height, "format": source.format,
+                    "sha256": sha256_file(path),
+                    "blank": all(low == high for low, high in rgba.getextrema()) or not rgba.getbbox(),
+                    "dominant_colors": ["#%02x%02x%02x" % pixel[:3] for pixel, _ in Counter(
+                        pixel for pixel in small.getdata() if pixel[3] > 0).most_common(8)]}
+    except ImportError:
+        return {"sha256": sha256_file(path), "limitations": ["Pillow unavailable; non-PNG raster checks unavailable"]}
+
+
+def convert_to_png(source, destination):
+    """Copy PNG bytes or perform a real raster conversion for other formats."""
+    source, destination = Path(source), Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.suffix.lower() == ".png":
+        if source.resolve() != destination.resolve():
+            shutil.copyfile(source, destination)
+        return
+    from PIL import Image
+    with Image.open(source) as image:
+        if image.mode not in {"RGB", "RGBA"}:
+            image = image.convert("RGBA")
+        image.save(destination, format="PNG")
 
 
 def _run_renderer(command, timeout=60):
@@ -1448,7 +1605,7 @@ def _browser_render(svg_path, png_path, executable, zoom=1.0):
     _, _, width, height = svg_box(root)
     if width <= 0 or height <= 0:
         return False, "invalid SVG canvas"
-    scale = min(4096 / width, 4096 / height, 1400 / height) * zoom
+    scale = zoom * min(1.0, 4096 / (width * zoom), 4096 / (height * zoom), 1400 / (height * zoom))
     pixel_width = max(1, round(width * scale))
     pixel_height = max(1, round(height * scale))
     with tempfile.TemporaryDirectory(prefix="series-browser-") as tmp:
@@ -1561,7 +1718,7 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True, 
         if result:
             return result[0], result[1], notes
     if allow_geometry_fallback:
-        engine, info, extra = geometry_render(svg_path, png_path)
+        engine, info, extra = geometry_render(svg_path, png_path, scale=scale)
         if engine:
             return engine, info, notes + extra
     return None, None, notes + ["No verified SVG rasterizer available"]
@@ -1746,7 +1903,7 @@ def _flatten_path(data):
     return subpaths
 
 
-def geometry_render(svg_path: Path, png_path: Path, height=720):
+def geometry_render(svg_path: Path, png_path: Path, height=720, scale=None):
     """Approximate primitives/path preview used only when no real SVG rasterizer exists."""
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -1756,7 +1913,10 @@ def geometry_render(svg_path: Path, png_path: Path, height=720):
     x0, y0, width, height_box = svg_box(root)
     if width <= 0 or height_box <= 0:
         return None, None, ["Invalid SVG canvas for geometry fallback"]
-    scale = min(4096 / max(width, 1), 4096 / max(height_box, 1), 1400 / max(height_box, 1))
+    if scale is not None:
+        scale = min(float(scale), 4096 / max(width, 1), 4096 / max(height_box, 1))
+    else:
+        scale = min(4096 / max(width, 1), 4096 / max(height_box, 1), 1400 / max(height_box, 1))
     image = Image.new("RGB", (max(1, round(width * scale)), max(1, round(height_box * scale))), "white")
     draw = ImageDraw.Draw(image)
     for element, ancestors, own, style in cascade(root):
@@ -1854,6 +2014,7 @@ def raster_wrapper_svg(raster_path: Path, width=None, height=None):
     root = ET.Element(svg_tag("svg"), {
         "viewBox": f"0 0 {int(width)} {int(height)}",
         "width": str(int(width)), "height": str(int(height)),
+        "data-series-raster-wrapper": "true", "data-editability": "raster-only",
     })
     ET.SubElement(root, svg_tag("image"), {"x": "0", "y": "0", "width": str(int(width)),
                                            "height": str(int(height)), "href": uri})
@@ -1955,24 +2116,33 @@ def text_layout_warnings(root, font_report=None):
         y = number(element.get("y"), 0.0)
         anchor = str(style.get("text-anchor", "start")).lower()
         left = x - width / 2 if anchor == "middle" else (x - width if anchor == "end" else x)
-        box = (left, y - size, width, size * 1.25)
+        local_box = (left, y - size, width, size * 1.25)
+        matrix = _identity_matrix()
+        for node in [*ancestors, element]:
+            matrix = _matrix_mul(matrix, _transform_matrix(node.get("transform", "")))
+        corners = [_apply_matrix(matrix, px, py) for px, py in
+                   ((left, local_box[1]), (left + width, local_box[1]),
+                    (left + width, local_box[1] + local_box[3]), (left, local_box[1] + local_box[3]))]
+        box = (min(point[0] for point in corners), min(point[1] for point in corners),
+               max(point[0] for point in corners) - min(point[0] for point in corners),
+               max(point[1] for point in corners) - min(point[1] for point in corners))
+        left, top, box_width, box_height = box
         label = text[:40]
-        transformed = bool(element.get("transform") or any(a.get("transform") for a in ancestors))
-        if not transformed:
-            text_boxes.append((box, label))
-        if left < x0 - 0.5 or left + width > x0 + canvas_width + 0.5 or y < y0 - 0.5 or y > y0 + canvas_height + 0.5:
+        text_boxes.append((box, label))
+        if left < x0 - 0.5 or left + box_width > x0 + canvas_width + 0.5 or top < y0 - 0.5 or top + box_height > y0 + canvas_height + 0.5:
             warnings.append(f"Text outside canvas: {label}")
-        if not transformed:
-            clip_reference = next((node.get("clip-path") for node in (element, *reversed(ancestors))
-                                   if node.get("clip-path")), None)
-            match = URL_RE.search(clip_reference or "")
-            clip = clip_paths.get(match.group(1).lstrip("#")) if match else None
-            clip_rect = next((child for child in clip if local(child.tag) == "rect"), None) if clip is not None else None
-            if clip_rect is not None:
-                clip_box = (number(clip_rect.get("x")), number(clip_rect.get("y")),
-                            number(clip_rect.get("width")), number(clip_rect.get("height")))
-                if intersection(box, clip_box) < 0.98 * box[2] * box[3]:
-                    warnings.append(f"Text may be clipped by clipPath: {label}")
+        clip_reference = next((node.get("clip-path") for node in (element, *reversed(ancestors))
+                               if node.get("clip-path")), None)
+        match = URL_RE.search(clip_reference or "")
+        clip = clip_paths.get(match.group(1).lstrip("#")) if match else None
+        clip_rect = next((child for child in clip if local(child.tag) == "rect"), None) if clip is not None else None
+        if clip_rect is not None:
+            clip_box = (number(clip_rect.get("x")), number(clip_rect.get("y")),
+                        number(clip_rect.get("width")), number(clip_rect.get("height")))
+            if clip_rect.get("transform") or (clip is not None and clip.get("transform")):
+                warnings.append(f"Text clip geometry requires visual review: {label}")
+            elif intersection(box, clip_box) < 0.98 * box_width * box_height:
+                warnings.append(f"Text may be clipped by clipPath: {label}")
         for ancestor in reversed(ancestors):
             if local(ancestor.tag) != "g" or not (
                     re.search(r"node|step|stage|box|cell|panel|module", element_role(ancestor)) or category_key(ancestor)):
@@ -1984,11 +2154,10 @@ def text_layout_warnings(root, font_report=None):
             if rect_width > 0 and width > rect_width * 1.08:
                 warnings.append(f"Text may overflow node ({width:.1f} > {rect_width:.1f}): {label}")
             break
-        if not transformed:
-            for asset_box in asset_boxes:
-                if intersection(box, asset_box) > 0.03 * width * size:
-                    warnings.append(f"Text overlaps asset icon: {label}")
-                    break
+        for asset_box in asset_boxes:
+            if intersection(box, asset_box) > 0.03 * width * size:
+                warnings.append(f"Text overlaps asset icon: {label}")
+                break
     for index, (left, left_label) in enumerate(text_boxes):
         for right, right_label in text_boxes[index + 1:]:
             area = intersection(left, right)
