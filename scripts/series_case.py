@@ -12,7 +12,7 @@ from series_core import (
     DEFS, SHAPES, TEXT, URL_RE, XLINK_HREF, browser_renderers, build_term_replacer, cascade, category_key, check_links,
     element_role, is_background, is_color, is_edge, is_visible_row, key, local, load_terms,
     natural_key, normalize_color, normalize_style, number, parse_svg, read_json, safe_stem, inspect_font,
-    sha256_bytes, sha256_file, svg_box, svg_info, semantic_role, inside, image_data_uri, write_json,
+    sha256_bytes, sha256_file, svg_box, svg_info, semantic_role, inside, image_data_uri, image_info, write_json,
 )
 
 IMAGE_SUFFIXES = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -154,7 +154,7 @@ def read_yaml_like(path: Path):
         return value.strip()
 
     def split_inline(value):
-        parts, start, quote, escaped = [], 0, None, False
+        parts, start, quote, escaped, depth = [], 0, None, False, 0
         for index, char in enumerate(value):
             if escaped:
                 escaped = False
@@ -165,11 +165,15 @@ def read_yaml_like(path: Path):
                     quote = None
                 elif quote is None:
                     quote = char
-            elif char == "," and quote is None:
+            elif quote is None and char in "[{":
+                depth += 1
+            elif quote is None and char in "]}":
+                depth -= 1
+            elif char == "," and quote is None and depth == 0:
                 parts.append(value[start:index])
                 start = index + 1
-        if quote is not None:
-            raise ValueError(f"Unsupported unterminated quote in {path}")
+        if quote is not None or depth != 0:
+            raise ValueError(f"Unsupported unterminated YAML flow value in {path}")
         parts.append(value[start:])
         return parts
 
@@ -177,8 +181,20 @@ def read_yaml_like(path: Path):
         value = without_comment(value.strip())
         if not value:
             return ""
-        if value.startswith("{") or value.startswith(("&", "*", "!")):
-            raise ValueError(f"Unsupported YAML flow mapping/anchor/tag in {path}: {value}")
+        if value.startswith("{"):
+            if not value.endswith("}"):
+                raise ValueError(f"Malformed YAML flow mapping in {path}: {value}")
+            result = {}
+            body = value[1:-1].strip()
+            for part in split_inline(body) if body else []:
+                field, sep, child = part.partition(":")
+                field = field.strip().strip("'\"")
+                if not sep or not field or field in result:
+                    raise ValueError(f"Invalid YAML flow mapping entry in {path}: {part}")
+                result[field] = scalar(child)
+            return result
+        if value.startswith(("&", "*", "!")):
+            raise ValueError(f"Unsupported YAML anchor/tag in {path}: {value}")
         if value.startswith("|") or value.startswith(">"):
             raise ValueError(f"Unsupported YAML block scalar in {path}")
         if value.startswith("[") or value.endswith("]"):
@@ -206,8 +222,35 @@ def read_yaml_like(path: Path):
             return float(value)
         return value
 
+    # Normalize block scalars before the indentation parser; quoted JSON strings
+    # preserve the same Unicode/newline content through scalar().
+    processed_lines = []
+    raw_lines = text.splitlines()
+    line_index = 0
+    while line_index < len(raw_lines):
+        raw_line = raw_lines[line_index]
+        block = re.match(r"^(\s*(?:-\s+)?[^:#]+:)\s*([>|])[-+]?\s*(?:#.*)?$", raw_line)
+        if not block:
+            processed_lines.append(raw_line)
+            line_index += 1
+            continue
+        parent_indent = len(raw_line) - len(raw_line.lstrip(" "))
+        collected = []
+        line_index += 1
+        while line_index < len(raw_lines):
+            child = raw_lines[line_index]
+            if child.strip() and len(child) - len(child.lstrip(" ")) <= parent_indent:
+                break
+            collected.append(child)
+            line_index += 1
+        nonblank_indents = [len(child) - len(child.lstrip(" ")) for child in collected if child.strip()]
+        content_indent = min(nonblank_indents) if nonblank_indents else parent_indent + 1
+        content_lines = [child[content_indent:] if child.strip() else "" for child in collected]
+        content = ("\n".join(content_lines) + "\n") if block.group(2) == "|" else (" ".join(content_lines) + "\n")
+        processed_lines.append(" " * parent_indent + block.group(1).strip() + " " + json.dumps(content, ensure_ascii=False))
+
     meaningful = []
-    for line_number, raw_line in enumerate(text.splitlines(), 1):
+    for line_number, raw_line in enumerate(processed_lines, 1):
         if "\t" in raw_line[:len(raw_line) - len(raw_line.lstrip())]:
             raise ValueError(f"Unsupported tab indentation in {path}:{line_number}")
         if not raw_line.strip() or raw_line.lstrip().startswith("#") or raw_line.strip() in {"---", "..."}:
@@ -231,8 +274,25 @@ def read_yaml_like(path: Path):
             if not item:
                 raise ValueError(f"Unsupported nested YAML list item in {path}:{line_number}")
             if re.match(r"^[^:'\"]+\s*:\s*", item):
-                raise ValueError(f"Unsupported YAML mapping inside list in {path}:{line_number}; install PyYAML")
-            parent.append(scalar(item))
+                field, _, child_value = item.partition(":")
+                field = field.strip()
+                mapping = {}
+                parent.append(mapping)
+                child_value = child_value.strip()
+                if child_value:
+                    mapping[field] = scalar(child_value)
+                    stack.append((indent, mapping))
+                else:
+                    child = None
+                    if index + 1 < len(meaningful) and meaningful[index + 1][0] > indent:
+                        next_line = meaningful[index + 1][1]
+                        child = [] if next_line == "-" or next_line.startswith("- ") else {}
+                    mapping[field] = child
+                    stack.append((indent, mapping))
+                    if isinstance(child, (dict, list)):
+                        stack.append((indent, child))
+            else:
+                parent.append(scalar(item))
             continue
         if not isinstance(parent, dict):
             raise ValueError(f"Unexpected YAML mapping entry in {path}:{line_number}")
@@ -569,14 +629,20 @@ def is_transparent_style(style):
 
 
 def find_reference_svg(case, base, files):
+    """Find an SVG or raster style reference (historical function name retained)."""
     candidates = []
+    extensions = (".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif")
     if isinstance(case, dict):
-        for k in ("reference_svg", "reference", "style_reference", "ref_svg", "example_svg"):
+        for k in ("reference_svg", "reference", "style_reference", "ref_svg", "example_svg",
+                  "reference_png", "reference_image", "style_reference_image"):
             v = case.get(k)
-            if isinstance(v, str) and v.lower().endswith(".svg"):
+            if isinstance(v, dict):
+                v = next((v.get(name) for name in ("path", "file", "source", "image", "svg") if isinstance(v.get(name), str)), None)
+            if isinstance(v, str) and v.lower().endswith(extensions):
                 candidates.append(v)
-    for name in ("reference.svg", "style_reference.svg", "ref.svg", "example.svg", "style.svg"):
-        candidates.append(name)
+    for stem in ("reference", "style_reference", "ref", "example", "style"):
+        for extension in extensions:
+            candidates.append(stem + extension)
     for c in candidates:
         p = Path(c)
         if not p.is_absolute():
@@ -584,7 +650,7 @@ def find_reference_svg(case, base, files):
         if p.is_file():
             return p.resolve()
     for p in files:
-        if p.suffix.lower() == ".svg" and re.search(r"(reference|style[_-]?ref|^ref\b|example)", p.stem, re.I):
+        if p.suffix.lower() in extensions and re.search(r"(reference|style[_-]?ref|^ref\b|example)", p.stem, re.I):
             if not any(part.casefold() in {"assets", "icons", "materials"} for part in p.parts):
                 return p
     return None
@@ -1396,13 +1462,20 @@ def assign_category_colors(figures, style, warnings):
     base = [style.get("node_fill"), style.get("secondary"), style.get("accent"), style.get("primary")]
     base += list(style.get("palette", []))
     excluded = {normalize_color(style.get("background")), normalize_color(style.get("text_color"))}
+    existing = style.get("category_colors", {})
+    stable = {}
+    if isinstance(existing, dict):
+        for name, value in existing.items():
+            color = normalize_color(value)
+            if re.fullmatch(r"#[0-9a-f]{6}", color or "") and color not in excluded:
+                stable[str(name)] = color
+                keys.add(str(name))
+    used = set(stable.values())
     colors = []
     for color in base:
         color = normalize_color(color)
-        if re.fullmatch(r"#[0-9a-f]{6}", color or "") and color not in excluded and color not in colors:
+        if re.fullmatch(r"#[0-9a-f]{6}", color or "") and color not in excluded and color not in used and color not in colors:
             colors.append(color)
-    if not colors:
-        return
     background = style.get("background", "#ffffff")
     if not re.fullmatch(r"#[0-9a-f]{6}", str(background)):
         background = "#ffffff"
@@ -1410,17 +1483,21 @@ def assign_category_colors(figures, style, warnings):
         a = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
         b = tuple(int(background[i:i + 2], 16) for i in (1, 3, 5))
         return "#%02x%02x%02x" % tuple(round(a[i] * (1 - fraction) + b[i] * fraction) for i in range(3))
+    new_keys = sorted(keys - set(stable))
     cycle = 1
-    while len(colors) < len(keys):
+    while len(colors) < len(new_keys):
         for color in list(base):
             normalized = normalize_color(color)
             if re.fullmatch(r"#[0-9a-f]{6}", normalized or ""):
                 candidate = blend(normalized, min(0.18 * cycle, 0.72))
-                if candidate not in excluded and candidate not in colors:
+                if candidate not in excluded and candidate not in used and candidate not in colors:
                     colors.append(candidate)
         cycle += 1
-    style["category_colors"] = {name: colors[index] for index, name in enumerate(sorted(keys))}
-    style["category_palette"] = colors[:len(keys)]
+        if cycle > 20 and len(colors) < len(new_keys):
+            raise ValueError("Unable to allocate distinct stable category colors")
+    stable.update({name: colors[index] for index, name in enumerate(new_keys)})
+    style["category_colors"] = {name: stable[name] for name in sorted(stable)}
+    style["category_palette"] = [style["category_colors"][name] for name in sorted(style["category_colors"])]
 
 
 def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets_arg=None, terms_arg=None):
@@ -1446,12 +1523,39 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
     case_dir = case_path.parent if case_path else base
 
     reference = find_reference_svg(case, base, files)
+    additional_references = []
+    for field in ("references", "style_references", "reference_images"):
+        values = case.get(field, []) if isinstance(case, dict) else []
+        if not isinstance(values, list):
+            values = [values]
+        for value in values:
+            if isinstance(value, dict):
+                value = next((value.get(name) for name in ("path", "file", "source", "image") if isinstance(value.get(name), str)), None)
+            if not isinstance(value, str):
+                continue
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                candidate = case_dir / candidate
+            if candidate.is_file() and candidate.resolve() != reference and candidate.suffix.lower() in IMAGE_SUFFIXES:
+                additional_references.append(candidate.resolve())
+    additional_references = list(dict.fromkeys(additional_references))
     reference_info = None
     if reference:
         try:
-            reference_info = extract_reference_style(parse_svg(reference))
+            if reference.suffix.lower() == ".svg":
+                reference_info = extract_reference_style(parse_svg(reference))
+                reference_info["kind"] = "svg"
+            else:
+                raster_reference = image_info(reference)
+                reference_info = {"kind": "raster", "width": raster_reference.get("width"),
+                                  "height": raster_reference.get("height"),
+                                  "observed_colors": raster_reference.get("dominant_colors", []),
+                                  "sha256": raster_reference.get("sha256"),
+                                  "role_inference": "not_attempted; raster reference is model style evidence"}
+                if raster_reference.get("animated"):
+                    raise ValueError("Animated raster style references require a static frame")
         except Exception as exc:
-            warnings.append(f"Reference SVG unreadable ({reference}): {exc}")
+            warnings.append(f"Reference image unreadable ({reference}): {exc}")
     style_raw, style_sources, _ = extract_style_raw(case, base, files, style_arg)
     style = normalize_style(style_raw, reference_info, task_text, warnings)
     font_report = inspect_font(style.get("font_family"))
@@ -1563,6 +1667,7 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
         "font": font_report,
         "style_sources": style_sources,
         "reference": str(reference) if reference else None,
+        "additional_references": [str(path) for path in additional_references],
         "reference_info": {k: v for k, v in (reference_info or {}).items() if k != "info"},
         "assets": assets,
         "asset_errors": asset_errors,
