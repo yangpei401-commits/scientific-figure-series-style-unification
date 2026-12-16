@@ -10,11 +10,16 @@ Outputs: unified SVG/PNG figures, unified_style.json, reusable_assets_map.json,
 optional contract-named config aliases, and result.json.
 """
 import argparse
+import datetime as _datetime
+import ipaddress
 import json
 import os
 import re
 import shutil
 import sys
+import time
+import urllib.parse
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -26,7 +31,7 @@ from series_core import (
     raster_wrapper_svg, read_json, render_png, sha256_file, style_lock_prompt, svg_box, svg_info,
     svg_tag, transform_svg, write_json, text_layout_warnings,
 )
-from science_integrity import integrity_report
+from science_integrity import integrity_report, visual_review_targets
 from model_workflow import accepted_call_for_job, build_model_prompt, validate_visual_review
 
 
@@ -239,12 +244,61 @@ def _schema_type_matches(value, expected):
     return True
 
 
+def _schema_format_error(value, format_name):
+    if not isinstance(value, str):
+        return None
+    try:
+        if format_name == "date":
+            _datetime.date.fromisoformat(value)
+        elif format_name == "time":
+            _datetime.time.fromisoformat(value.replace("Z", "+00:00"))
+        elif format_name == "date-time":
+            _datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        elif format_name == "email":
+            if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+                raise ValueError("invalid email")
+        elif format_name == "uri":
+            if not urllib.parse.urlparse(value).scheme:
+                raise ValueError("URI requires a scheme")
+        elif format_name == "uri-reference":
+            if re.search(r"\s", value):
+                raise ValueError("URI reference contains whitespace")
+        elif format_name in {"ipv4", "ipv6"}:
+            address = ipaddress.ip_address(value)
+            if address.version != int(format_name[-1]):
+                raise ValueError("wrong IP version")
+        elif format_name == "uuid":
+            uuid.UUID(value)
+        elif format_name == "regex":
+            re.compile(value)
+        elif format_name == "json-pointer":
+            if value and (not value.startswith("/") or re.search(r"~(?:[^01]|$)", value)):
+                raise ValueError("invalid JSON pointer")
+        else:
+            return f"format {format_name!r} cannot be verified without a full JSON Schema backend"
+    except (ValueError, TypeError, re.error):
+        return f"does not match format {format_name!r}"
+    return None
+
+
 def validate_schema_subset(value, schema, path="$", _root=None):
     """Dependency-free validation with local refs and fail-closed unsupported keywords."""
+    if isinstance(schema, bool):
+        return [] if schema else [f"{path}: rejected by false schema"]
     if not isinstance(schema, dict):
-        return []
+        return [f"{path}: invalid non-object schema"]
     root = schema if _root is None else _root
     errors = []
+    annotations = {"$schema", "$id", "$anchor", "$comment", "$defs", "definitions", "title", "description",
+                   "default", "examples", "readOnly", "writeOnly", "deprecated", "contentEncoding", "contentMediaType"}
+    supported = {"$ref", "format", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "type", "const", "enum",
+                 "required", "properties", "dependentRequired", "dependentSchemas", "dependencies", "additionalProperties",
+                 "patternProperties", "propertyNames", "minProperties", "maxProperties", "minItems", "maxItems",
+                 "uniqueItems", "prefixItems", "contains", "minContains", "maxContains", "items", "additionalItems",
+                 "minLength", "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}
+    for keyword in sorted(set(schema) - annotations - supported):
+        if not str(keyword).lower().startswith("x-"):
+            errors.append(f"{path}: unsupported schema keyword {keyword!r}")
     if "$ref" in schema:
         reference = schema["$ref"]
         if not isinstance(reference, str) or not reference.startswith("#/"):
@@ -258,7 +312,9 @@ def validate_schema_subset(value, schema, path="$", _root=None):
             return [f"{path}: unresolvable $ref {reference}"]
         errors.extend(validate_schema_subset(value, target, path, root))
     if "format" in schema:
-        errors.append(f"{path}: format {schema['format']!r} cannot be verified without a full JSON Schema backend")
+        format_error = _schema_format_error(value, schema["format"])
+        if format_error:
+            errors.append(f"{path}: {format_error}")
     if schema.get("allOf"):
         for part in schema["allOf"]:
             errors.extend(validate_schema_subset(value, part, path, root))
@@ -284,6 +340,10 @@ def validate_schema_subset(value, schema, path="$", _root=None):
     if "enum" in schema and value not in schema["enum"]:
         errors.append(f"{path}: not in enum")
     if isinstance(value, dict):
+        if "minProperties" in schema and len(value) < schema["minProperties"]:
+            errors.append(f"{path}: fewer than minProperties {schema['minProperties']}")
+        if "maxProperties" in schema and len(value) > schema["maxProperties"]:
+            errors.append(f"{path}: more than maxProperties {schema['maxProperties']}")
         for name in schema.get("required", []):
             if name not in value:
                 errors.append(f"{path}: missing required property {name}")
@@ -292,6 +352,21 @@ def validate_schema_subset(value, schema, path="$", _root=None):
             for name, child in properties.items():
                 if name in value:
                     errors.extend(validate_schema_subset(value[name], child, f"{path}.{name}", root))
+        patterns = schema.get("patternProperties", {})
+        patterned = set()
+        if isinstance(patterns, dict):
+            for pattern, child in patterns.items():
+                try:
+                    for name in value:
+                        if re.search(pattern, name):
+                            patterned.add(name)
+                            errors.extend(validate_schema_subset(value[name], child, f"{path}.{name}", root))
+                except re.error:
+                    errors.append(f"{path}: invalid patternProperties expression {pattern!r}")
+        property_names = schema.get("propertyNames")
+        if isinstance(property_names, (dict, bool)):
+            for name in value:
+                errors.extend(validate_schema_subset(name, property_names, f"{path}.{name}<name>", root))
         dependent = schema.get("dependentRequired", {})
         if isinstance(dependent, dict):
             for name, requirements in dependent.items():
@@ -299,27 +374,70 @@ def validate_schema_subset(value, schema, path="$", _root=None):
                     for requirement in requirements if isinstance(requirements, list) else []:
                         if requirement not in value:
                             errors.append(f"{path}: {name} requires {requirement}")
-        if schema.get("additionalProperties") is False and isinstance(properties, dict):
-            extras = sorted(set(value) - set(properties))
-            if extras:
-                errors.append(f"{path}: additional properties not allowed: {', '.join(extras)}")
+        dependent_schemas = schema.get("dependentSchemas", {})
+        if isinstance(dependent_schemas, dict):
+            for name, child in dependent_schemas.items():
+                if name in value:
+                    errors.extend(validate_schema_subset(value, child, path, root))
+        dependencies = schema.get("dependencies", {})
+        if isinstance(dependencies, dict):
+            for name, requirement in dependencies.items():
+                if name not in value:
+                    continue
+                if isinstance(requirement, list):
+                    for needed in requirement:
+                        if needed not in value:
+                            errors.append(f"{path}: {name} requires {needed}")
+                else:
+                    errors.extend(validate_schema_subset(value, requirement, path, root))
+        extras = sorted(set(value) - (set(properties) if isinstance(properties, dict) else set()) - patterned)
+        additional = schema.get("additionalProperties", True)
+        if additional is False and extras:
+            errors.append(f"{path}: additional properties not allowed: {', '.join(extras)}")
+        elif isinstance(additional, dict):
+            for name in extras:
+                errors.extend(validate_schema_subset(value[name], additional, f"{path}.{name}", root))
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             errors.append(f"{path}: expected at least {schema['minItems']} items")
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             errors.append(f"{path}: expected at most {schema['maxItems']} items")
-        if isinstance(schema.get("contains"), dict):
+        if schema.get("uniqueItems"):
+            canonical = [json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for item in value]
+            if len(set(canonical)) != len(canonical):
+                errors.append(f"{path}: array items are not unique")
+        prefix = schema.get("prefixItems")
+        if isinstance(prefix, list):
+            for index, child in enumerate(prefix[:len(value)]):
+                errors.extend(validate_schema_subset(value[index], child, f"{path}[{index}]", root))
+        if isinstance(schema.get("contains"), (dict, bool)):
             matches = sum(not validate_schema_subset(item, schema["contains"], f"{path}[{index}]", root)
                           for index, item in enumerate(value))
             minimum = schema.get("minContains", 1)
             if matches < minimum:
                 errors.append(f"{path}: contains matched {matches}, expected at least {minimum}")
-        if isinstance(schema.get("items"), dict):
-            for index, item in enumerate(value):
-                errors.extend(validate_schema_subset(item, schema["items"], f"{path}[{index}]", root))
+            if "maxContains" in schema and matches > schema["maxContains"]:
+                errors.append(f"{path}: contains matched {matches}, expected at most {schema['maxContains']}")
+        items = schema.get("items")
+        if isinstance(items, list):
+            for index, child in enumerate(items[:len(value)]):
+                errors.extend(validate_schema_subset(value[index], child, f"{path}[{index}]", root))
+            if len(value) > len(items):
+                additional = schema.get("additionalItems", True)
+                if additional is False:
+                    errors.append(f"{path}: additional tuple items are not allowed")
+                elif isinstance(additional, dict):
+                    for index in range(len(items), len(value)):
+                        errors.extend(validate_schema_subset(value[index], additional, f"{path}[{index}]", root))
+        elif isinstance(items, (dict, bool)):
+            start = len(prefix) if isinstance(prefix, list) else 0
+            for index, item in enumerate(value[start:], start):
+                errors.extend(validate_schema_subset(item, items, f"{path}[{index}]", root))
     if isinstance(value, str):
         if "minLength" in schema and len(value) < schema["minLength"]:
             errors.append(f"{path}: shorter than minLength {schema['minLength']}")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: longer than maxLength {schema['maxLength']}")
         if schema.get("pattern"):
             try:
                 if not re.search(schema["pattern"], value):
@@ -331,6 +449,24 @@ def validate_schema_subset(value, schema, path="$", _root=None):
             errors.append(f"{path}: below minimum {schema['minimum']}")
         if "maximum" in schema and value > schema["maximum"]:
             errors.append(f"{path}: above maximum {schema['maximum']}")
+        exclusive_minimum = schema.get("exclusiveMinimum")
+        exclusive_maximum = schema.get("exclusiveMaximum")
+        if isinstance(exclusive_minimum, (int, float)) and not isinstance(exclusive_minimum, bool) and value <= exclusive_minimum:
+            errors.append(f"{path}: not above exclusiveMinimum {exclusive_minimum}")
+        if exclusive_minimum is True and "minimum" in schema and value <= schema["minimum"]:
+            errors.append(f"{path}: not above exclusive minimum {schema['minimum']}")
+        if isinstance(exclusive_maximum, (int, float)) and not isinstance(exclusive_maximum, bool) and value >= exclusive_maximum:
+            errors.append(f"{path}: not below exclusiveMaximum {exclusive_maximum}")
+        if exclusive_maximum is True and "maximum" in schema and value >= schema["maximum"]:
+            errors.append(f"{path}: not below exclusive maximum {schema['maximum']}")
+        if "multipleOf" in schema:
+            divisor = schema["multipleOf"]
+            if not isinstance(divisor, (int, float)) or isinstance(divisor, bool) or divisor <= 0:
+                errors.append(f"{path}: invalid multipleOf {divisor!r}")
+            else:
+                quotient = value / divisor
+                if abs(quotient - round(quotient)) > 1e-9 * max(1.0, abs(quotient)):
+                    errors.append(f"{path}: not a multiple of {divisor}")
     return errors
 
 
@@ -340,7 +476,7 @@ def schema_field_errors(result, schemas, field):
         if not isinstance(schema, dict):
             continue
         properties = schema.get("properties", {})
-        if isinstance(properties, dict) and isinstance(properties.get(field), dict) and field in result:
+        if isinstance(properties, dict) and isinstance(properties.get(field), (dict, bool)) and field in result:
             errors.extend(validate_schema_subset(result[field], properties[field], "$." + field, schema))
     return errors
 
@@ -418,6 +554,8 @@ def image_generation_jobs(ctx, figure_meta, figures_payload):
     reference = ctx.get("reference")
     if reference:
         reference = Path(os.path.relpath(reference, ctx["base"])).as_posix()
+    additional_references = [Path(os.path.relpath(path, ctx["base"])).as_posix()
+                             for path in ctx.get("additional_references", [])]
     for meta in figure_meta:
         source = str(meta.get("source"))
         payload = payload_by_source.get(source, {})
@@ -436,17 +574,31 @@ def image_generation_jobs(ctx, figure_meta, figures_payload):
                 record["target_object"] = asset.get("target_object", asset.get("id"))
                 relevant_assets.append(record)
         summary = payload.get("summary", {})
-        labels = payload.get("labels", []) or meta.get("labels", [])
+        source_labels = [str(value) for value in (payload.get("labels", []) or [])]
+        declared_labels = []
+        for value in meta.get("labels", []) or []:
+            if isinstance(value, dict):
+                value = next((value.get(name) for name in ("text", "label", "value", "name") if value.get(name) is not None), None)
+            if value is not None:
+                declared_labels.append(str(value))
+        labels = list(dict.fromkeys(declared_labels + source_labels)) if declared_labels else source_labels
+        try:
+            review_targets = visual_review_targets(parse_svg(inside(out, output).read_bytes()))
+        except Exception:
+            review_targets = {"labels": [], "objects": [], "connectors": []}
+        labels = list(dict.fromkeys(labels + review_targets.get("labels", [])))
         base_prompt = style_lock_prompt(ctx["style"], {source: labels}, extra_rules=[
             "Use only the listed assets and preserve their exact count.",
             "Preserve the listed canvas, node count, connector count, direction and every label verbatim.",
-            "Return the requested output file; do not return instructions or an unchanged input copy.",
+            "Return editable SVG when supported; otherwise return a non-blank lossless PNG with the same aspect ratio for vector derivation.",
+            "Do not return instructions or an unchanged input copy.",
         ])
         job = {
             "job_id": job_id, "source": source, "kind": meta.get("kind"),
             "input": payload.get("source_path", source), "output": output,
             "candidate_output": job_id + Path(output or ".png").suffix,
             "deterministic_baseline": output, "preview": meta.get("png"), "reference": reference,
+            "additional_references": additional_references,
             "assets": relevant_assets, "asset_requirements": relevant_assets,
             "canvas": {name: summary.get(name) for name in ("viewBox", "width", "height")},
             "width": summary.get("width"), "height": summary.get("height"), "viewBox": summary.get("viewBox"),
@@ -459,8 +611,29 @@ def image_generation_jobs(ctx, figure_meta, figures_payload):
             "next_action": "invoke_native_image_tool_or_declared_cli",
             "call_policy": {"first_pass_before_retries": True, "global_max_requests": 64,
                             "global_total_seconds": 900, "reserve_export_audit_seconds": 120},
+            "review_checklist": {"labels": list(labels),
+                                 "objects": review_targets.get("objects", []),
+                                 "connectors": review_targets.get("connectors", []),
+                                 "connector_count": summary.get("edge_count"),
+                                 "direction": summary.get("direction"),
+                                 "assets": [{"asset_id": asset.get("id"), "expected_count": asset.get("count"),
+                                             "target_object": asset.get("target_object")} for asset in relevant_assets],
+                                 "required_boolean_fields": ["labels_preserved", "topology_preserved", "assets_preserved",
+                                                              "style_consistent", "layout_clear"]},
         }
         job["prompt"] = build_model_prompt({**job, "prompt": base_prompt})
+        job["tool_candidates"] = [{name: tool.get(name) for name in
+                                   ("id", "type", "model", "capabilities", "inputs", "outputs", "input_schema", "output_schema", "timeout")
+                                   if tool.get(name) is not None}
+                                  for tool in ctx.get("resources", {}).get("image_tools", [])]
+        job["output_policy"] = {"preferred": "editable_svg", "accepted_model_candidate": ["svg", "png"],
+                                "raster_derivation": "model-raster-reviewed-vector-baseline",
+                                "raster_wrapper_allowed_as_editable": False}
+        if meta.get("kind") == "raster":
+            render_fields = flatten_fields({"case": ctx.get("case", {}), "contract": ctx.get("contract", {}),
+                                            "style": ctx.get("style", {})})
+            job["target_width"] = number(render_fields.get("pngwidth", render_fields.get("targetwidth", 0)), 0.0) or None
+            job["target_height"] = number(render_fields.get("pngheight", render_fields.get("targetheight", 0)), 0.0) or None
         jobs.append(job)
     return jobs
 
@@ -568,14 +741,18 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
             stored_jobs = stored["jobs"]
     generation = image_generation_summary(ctx, figure_meta, image_generation_record, figures_payload, stored_jobs, out)
     if generation["required"]:
+        accepted_sources = set(generation.get("accepted_sources", []))
         for job in generation["jobs"]:
-            for call in generation["calls"]:
-                if call.get("job_id") == job.get("job_id") and call.get("status") == "completed":
-                    review_errors = validate_visual_review(call.get("visual_review"), job)
-                    for error in review_errors:
-                        message = f"{job['source']}: {error}"
-                        issues.append(message)
-                        blocking_issues.append(message)
+            if job.get("source") in accepted_sources:
+                continue
+            current = next((call for call in reversed(generation["calls"])
+                            if call.get("job_id") == job.get("job_id") and call.get("status") == "completed" and
+                            call.get("candidate_output") == job.get("candidate_output")), None)
+            if current:
+                for error in validate_visual_review(current.get("visual_review"), job):
+                    message = f"{job['source']}: {error}"
+                    issues.append(message)
+                    blocking_issues.append(message)
         write_json(out / "image_generation_jobs.json", {
             "version": 2, "case_id": ctx["case"].get("case_id", ctx["case"].get("caseId", ctx["case"].get("id"))),
             "stage": generation["stage"], "jobs": generation["jobs"],
@@ -608,6 +785,18 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
         "Honor every case-specific asset-to-figure mapping and count.",
         "Do not add, remove, flip or rewrite scientific content, node counts or connectors.",
     ])
+    def partition_issue_lists(values, blocking):
+        unique = list(dict.fromkeys(values))
+        blocking_set = set(blocking)
+        capability_markers = ("raster input preserved", "image generation/edit required", "font availability unverified",
+                              "requested font", "jsonschema unavailable", "placeholder", "schema:", "approximate geometry",
+                              "no verified png", "editable svg required", "unavailable", "not accepted for every figure")
+        limitations = [item for item in unique if item in blocking_set or
+                       any(marker in item.casefold() for marker in capability_markers)]
+        warnings = [item for item in unique if item not in limitations]
+        return limitations, warnings
+
+    initial_limitations, initial_warnings = partition_issue_lists(issues, blocking_issues)
     result = {
         "case_id": case_id,
         "status": "success" if not blocking_issues else "partial",
@@ -647,8 +836,8 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
                          for a in assets_record["assets"]],
         "unified_style_values": style,
         "metrics": metrics,
-        "limitations": list(dict.fromkeys(issues)),
-        "warnings": list(dict.fromkeys(issues)),
+        "limitations": initial_limitations,
+        "warnings": initial_warnings,
         "output_contract": ctx.get("contract", {}),
         "contract": ctx.get("contract", {}),
         "style_lock_prompt": prompt,
@@ -661,18 +850,17 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
     if generation["required"] and generation["status"] != "completed":
         note = "Image generation/edit required but not accepted for every figure; recorded status: " + generation["status"]
         result["limitations"] = list(dict.fromkeys(result["limitations"] + [note]))
-        result["warnings"] = result["limitations"]
         result["status"] = "partial"
         result["stage"] = generation["stage"]
     notes, placeholders = apply_contract_fields(result, ctx, out)
     if notes:
         result["limitations"] = list(dict.fromkeys(result["limitations"] + notes))
-        result["warnings"] = result["limitations"]
     result["contract_placeholder_fields"] = placeholders
     schema_notes = validate_result_schema(result, ctx.get("result_schemas", []))
     if schema_notes:
-        result["limitations"] = list(dict.fromkeys(result["limitations"] + schema_notes))
-        result["warnings"] = result["limitations"]
+        schema_limitations, schema_warnings = partition_issue_lists(schema_notes, schema_notes)
+        result["limitations"] = list(dict.fromkeys(result["limitations"] + schema_limitations))
+        result["warnings"] = list(dict.fromkeys(result["warnings"] + schema_warnings))
     schema_failures = [note for note in schema_notes if note.startswith("Schema:") or note.startswith("Schema validation error:")]
     if placeholders or schema_failures:
         result["status"] = "partial"
@@ -687,8 +875,22 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
         rel: (rel.replace("\\", "/").casefold() == "result.json" or inside(out, rel).is_file())
         for rel in ctx.get("required_files", [])
     }
-    result["ok"] = result["status"] == "success" and all(result["contract_files_present"].values())
     result["hard_errors"] = list(dict.fromkeys(blocking_issues + notes + schema_failures))
+    generation_incomplete = generation.get("required") and generation.get("status") != "completed"
+    if result["hard_errors"] or generation_incomplete or placeholders or schema_failures:
+        result["status"] = "partial"
+    if placeholders or schema_failures:
+        result["stage"] = "CONTRACT_INVALID"
+        result["next_action"] = "resolve_contract_errors"
+    elif generation_incomplete:
+        pending = next((job for job in generation.get("jobs", []) if job.get("source") not in generation.get("accepted_sources", [])), None)
+        result["next_action"] = (pending or {}).get("next_action", "complete_image_generation_and_review")
+    elif result["hard_errors"]:
+        result["next_action"] = "resolve_blocking_issues"
+    else:
+        result["next_action"] = "complete"
+    result["ok"] = (result["status"] == "success" and not result["hard_errors"] and not generation_incomplete and
+                    not placeholders and not schema_failures and all(result["contract_files_present"].values()))
     result["file_manifest"] = output_file_manifest(out, files)
     return result
 
@@ -735,6 +937,7 @@ def unify(ctx, out):
     after_infos = []
     used_assets = set()
     used_counts = {}
+    rendering_deadline = time.monotonic() + 180.0
     for fig in ctx["figures"]:
         source = Path(fig["source"])
         entry = ctx["plan"].get(fig["source"], {})
@@ -765,7 +968,7 @@ def unify(ctx, out):
                 svg_path.parent.mkdir(parents=True, exist_ok=True)
                 ET.ElementTree(root).write(svg_path, encoding="utf-8", xml_declaration=True)
                 render_scale, render_policy = figure_png_scale(ctx, source)
-                engine, preview, notes = render_png(svg_path, png_path, scale=render_scale)
+                engine, preview, notes = render_png(svg_path, png_path, scale=render_scale, deadline=rendering_deadline)
                 issues.extend(f"{fig_name}: {note}" for note in notes if note and not note.startswith("cairosvg:"))
                 if engine is None:
                     message = f"{fig_name}: no verified PNG preview could be rendered"
