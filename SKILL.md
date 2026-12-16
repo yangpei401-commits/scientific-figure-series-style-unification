@@ -1,82 +1,76 @@
 ---
 name: scientific-figure-series-style-unification
-description: Reusable workflow and offline scripts to unify the visual style, reuse provided assets, preserve scientific content and topology, and export reusable style/asset configurations across a series of scientific figures, including newly added or replaced figures.
+description: Reusable workflow and offline scripts to unify scientific figure series with mandatory per-figure image-model workflows, deterministic SVG baselines, exact asset reuse, scientific integrity audits, and reusable style/asset configurations, including newly added or replaced figures.
 ---
 
 # 科研系列图素材复用与风格统一
 
-本 Skill 面向“多张关联科研插图（SVG 系列图为主）统一对象画法、图标、配色、字体、描边与背景，同时保留原有科学内容、节点数量、连线拓扑与布局方向”的任务。脚本离线运行，支持案例输入 `case.json`、`style.*`、`assets_map.*`、`terms.*`、参考图 `reference.svg` 及 `output_contract` 的多种常见字段别名。
+本 Skill 处理多张关联科研插图的对象画法、图标、配色、字体、描边和背景统一，同时保留标签、数字、单位、节点数量、连线拓扑与布局方向。适用于 SVG 或位图系列、指定素材复用、术语校准以及新增/替换图稿；不适用于自由创作科学内容或仅编辑单张图而没有系列约束的任务。
 
-## 硬性红线（不可违背）
+## 硬性红线
 
-1. **科学内容守恒**：不得删除、增加或改写科学节点、标签、数字、单位、限定词、箭头方向、连线端点或布局主轴方向；仅当案例明确给出术语映射（如 `terms.csv` / `terms.json`）时才替换对应术语。
-2. **素材准确复用**：案例指定的对象、素材文件、使用图稿范围和数量必须落实；外部 SVG/PNG 素材必须内嵌为自包含内容，不得残留失效外部链接，也不得用相近图标替代指定素材。
-3. **系列风格统一**：同一系列图稿共用同一套调色板、普通节点填充/描边、连线颜色/线宽、字体族与字号层级、背景；不得保留普通对象中的旧配色、旧字体或隐藏 CSS 离群值。数据系列、图例、色阶等语义颜色必须保留，显式类别按跨图一致的类别调色板映射，不得为统一外观而抹平科学编码。
-4. **真实交付**：必须在 `/app/output` 生成实际图稿、可复用的样式配置与素材对应关系，以及包含 `case_id` 并满足案例 `output_contract` 的 `/app/output/result.json`；不得只给建议或伪造已完成的结果。
-5. **诚实限制**：无可用 SVG 光栅化器、无可用生图模型或源图为位图时，如实写入 `limitations`，不得宣称已做未做的像素级统一或视觉验证。
+1. **本题每张图都必须有真实图像模型调用**。普通 SVG 也不能仅凭确定性转换报告成功。确定性脚本只生成科学约束、统一样式和候选基线；没有已验收模型调用时，状态必须保持 `partial/PREPARED`。
+2. **科学内容守恒**：不得增删或改写节点、标签、数字、单位、限定词、连线端点、箭头方向和布局主轴；只有明确术语表授权的替换才可执行。
+3. **素材精确复用**：对象—素材—图稿范围—逐图数量必须一一落实。不得用近似图标替代，也不得仅凭 `data-series-icon` 名称宣称素材正确。
+4. **系列风格一致**：普通节点、连线、字体层级、背景和显式类别使用跨图一致规则；数据系列、图例、色阶等语义颜色及其 paint server/marker/symbol 定义必须保留。
+5. **真实交付**：在 `/app/output` 生成契约要求的 SVG/PNG、可复用样式和素材配置、`result.json`；在 `/app/work` 保存候选、调用记录、请求账本和对照证据。不得伪造模型、视觉复核、token、费用或原生会话事件。
+6. **失败关闭**：显式案例损坏、图稿漏解析、未支持 CSS、科学签名变化、素材载荷/数量错误、输出冲突、占位契约字段或近似渲染冒充真实预览时，不得成功。
 
-## 任务快速路由表
+## 路由
 
-| 场景 | 推荐入口 | 参考文档 |
-|---|---|---|
-| SVG 系列图统一 + 素材内嵌 + 术语校准 + 配置导出 | `inspect_series.py` → `unify_svg_series.py` → `render_and_audit_series.py` | 本文件 |
-| 新增/替换第 N+1 张图，沿用已确认风格与素材 | 重跑 `unify_svg_series.py`，追加 `--style /app/output/unified_style.json --assets-map /app/output/reusable_assets_map.json` | `references/input-output-contract.md` |
-| 位图输入、或任务明确要求调用生图/图编模型 | 读取 `references/style-lock-and-imagegen-protocol.md`，实际调用 `resources.yaml` 提供的工具；可用 `run_image_generation_jobs.py --command-file ...` 执行逐图任务，再用 `--image-generation-record` 绑定输出与哈希 | `references/style-lock-and-imagegen-protocol.md` |
-| `output_contract` 字段或文件名特殊、需要单独重装 `result.json` | `render_and_audit_series.py build-result /input /app/output --case /input/case.json` | `references/input-output-contract.md` |
-| 样式/素材/术语自动解析不全 | 在 `/app/work/` 写覆盖文件，通过 `--style`、`--assets-map` 或 `--terms` 传入后重跑 | `references/input-output-contract.md` |
+| 场景 | 行动 |
+|---|---|
+| 本题的 SVG/位图系列统一 | `inspect_series.py` → `unify_svg_series.py` 准备基线与每图 job → Harness 原生图像工具逐图调用 → 严格视觉复核 → `build-result` → 独立审计 |
+| 新增/替换第 N+1 张图 | 复用 `unified_style.json`、`reusable_assets_map.json` 和已验收参考图；仍须为新图调用模型 |
+| 环境明确提供真实 CLI | 使用 `run_image_generation_jobs.py --command-file`；输出只进入 `/app/work/model_candidates` |
+| 只有 Harness 原生工具 | 直接调用该工具，不要求也不虚构 command-file；按本文件记录相同调用链 |
+| 无可用模型或调用失败 | 保留基线、job 和失败记录，`status=partial`；不得把 `PREPARED` 当作完成 |
+| 样式/素材/术语解析不全 | 在 `/app/work` 写覆盖文件，通过 `--style`、`--assets-map`、`--terms` 重跑 |
 
-## 最短 4 步闭环
+## Step 0 — 读取契约并冻结预算
 
-### Step 0 — 读题与锁定契约
+完整读取 `/input/task.md`、`/input/case.json` 和 `environment/resources.yaml`，记录：
 
-先完整读取 `/input/task.md` 和 `/input/case.json`，记录：
+- `case_id`、图稿清单、参考图、素材映射、术语表和 `output_contract`；
+- 每张图的输入、输出、标签、数量、拓扑、画布及可编辑 SVG 要求；
+- 全局最多 64 次模型请求、900 秒总时间，预留至少 120 秒用于导出和审计。
 
-- `case_id`（必须原样写入 `result.json`）；
-- 系列图数量、输入路径、哪些图是新增或待替换；
-- 指定对象、可用素材及数量、素材到图稿的对应关系；
-- 样式规则（调色板、字体、字号、线宽、背景）与参考图；
-- `output_contract` 要求的全部输出文件名、目录与 `result.json` 字段；
-- 是否要求 PNG 预览、是否要求调用生图/图编模型。
+所有图先完成首轮调用，再按失败原因定向重试。每次调用立即写 checkpoint；已验收图续跑时跳过。外部 CLI 内部实际模型请求数不可见时，只能记录“工具调用 1 次、内部请求数未知”。
 
-不要先假设文件名；以 `/input/case.json` 和 `/input/task.md` 的显式要求优先。
-
-### Step 1 — 只读勘察
+## Step 1 — 只读勘察与资源解析
 
 ```bash
 python3 /skills/weekly-skill/scripts/inspect_series.py /input \
   --case /input/case.json --output /app/output
 ```
 
-查看返回的紧凑 JSON：
+检查 `figures`、`style`、`assets`、`terms`、`required_files`、`required_fields`、`result_schemas` 和 `resources`。`resources.image_tools[]` 只保留结构化工具字段；状态含义为：
 
-- `figures`：识别到的系列图、输入类型与计划输出文件名；
-- `style`：解析后的调色板、节点/连线/文字色、字体与线宽；
-- `assets`：素材清单、别名、适用图稿范围与数量要求；
-- `terms`、`required_files`、`required_fields`、`result_schemas`；
-- `resources`：`environment/resources.yaml` 中与生图/图编有关的线索，以及本地可用渲染器、Chromium 浏览器与 Python 模块；
-- `warnings`：非致命提示。
+- `declared`：发现工具声明，但输入/能力尚不完整；
+- `resolved`：工具 ID 与类型/能力/输入信息可解析，可以尝试真实调用；
+- `call_succeeded`：实际调用成功并通过自动检查；
+- `accepted`：科学语义、素材、最终哈希与视觉复核均通过。
 
-如发现系列图被漏选、参考图被误选或素材范围不对，按 `references/input-output-contract.md` 调整参数或传入覆盖文件。
+名称或注释中出现“image/generate”不等于 `ready_for_model`。不得读取或复制凭据到输出。
 
-### Step 2 — 执行风格统一与可复用配置导出
+## Step 2 — 生成确定性基线与每图模型任务
 
 ```bash
 python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
   --case /input/case.json
 ```
 
-默认完成：
+该步骤会：
 
-1. 读取并宽容解析 `case.json`、`style.*`、`assets_map.*`、`terms.*`、参考图与 `output_contract`；
-2. 将 SVG 的 CSS/内联样式/呈现属性物化为统一风格，只改视觉属性，不移动几何对象；按 `connector`、`node`、`icon`、`data_mark`、`legend`、`background` 分类处理，开放路径不再仅凭外形被视为连线；
-3. 按术语表替换标签文本（若提供），不改未授权术语；保留数据驱动颜色与图例色，显式 `data-category` / `data-series` 等类别跨图映射到稳定调色板；
-4. 按别名与多属性（`id`、`class`、`data-name`、`data-asset`、`inkscape:label`、`href` 等）匹配并内嵌外部素材，`data-series-icon` 标识的图标不计入科学节点；逐图数量必须精确相等，范围不得越界；
-5. 保留素材原有 transform、透明度、clip/mask 与对齐，支持 `preserveAspectRatio` 的 `none`、`meet`、`slice`；`slice` 使用嵌套视口裁切；
-6. 检查字体实际可用性，字体替换与文字越界、clip-path 裁剪、文字—图标/文字重叠写入结果；不自动移动科学内容来消除警告；
-7. 输出统一后的 SVG、默认 2× 的 PNG 预览、`unified_style.json`、`reusable_assets_map.json`、按契约命名的样式/素材 JSON 别名，以及初始 `/app/output/result.json`；可用 `png_scale`、`png_width` 或 `png_height` 控制分辨率并保持宽高比。PNG 优先使用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、Chromium 等真实渲染后端，近似几何回退只作最后降级；
-8. 每张图写入独立 raw-XML 科学完整性签名与渲染证据；位图或显式生图要求同时生成 `/app/output/image_generation_jobs.json` 逐图任务清单。
+1. 物化支持的 CSS；未支持选择器、`var()` 或条件样式失败关闭；
+2. 统一普通节点、连线、字体和背景，保留数据/图例及其引用定义的科学颜色；
+3. 按授权术语表替换文本，保留上下标和相对字号；
+4. 内嵌素材并验证源 SHA-256、规范化矢量/位图载荷、范围与逐图精确数量；
+5. 输出确定性 SVG/PNG 基线、样式/素材配置、`image_generation_jobs.json` 和 `partial` 状态的初始 `result.json`。
 
-新增或替换图稿复用既有风格时：
+每个 job 包含 `job_id`、源图、参考图、确定性基线、完整素材源、角色附件、逐字标签、节点/连线/方向、画布、逐资产数量和风格锁。生产默认所有 job 为 `PREPARED` 且 `model_invocation_required=true`。`SERIES_DETERMINISTIC_TEST=1` 只供本地算法单元测试，本题执行禁止设置。
+
+新增/替换图复用配置：
 
 ```bash
 python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output \
@@ -85,96 +79,70 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output 
   --assets-map /app/output/reusable_assets_map.json
 ```
 
-若案例样式/素材映射未被自动识别，先在 `/app/work/` 写覆盖文件并传入：
+## Step 3 — 逐图真实模型调用
+
+详细记录格式见 `references/style-lock-and-imagegen-protocol.md`。
+
+### Harness 原生工具路径
+
+1. 从 `resources.image_tools` 选择 resolved 工具并直接调用宿主图像生成/编辑工具；没有真实 CLI 时不要生成 command-file。
+2. 把原图作为 `source`、参考图作为 `style_reference`、确定性基线作为 `deterministic_baseline`，每个素材作为独立 `asset` 附件。内联 SVG/data URI 先物化到 `/app/work/model_inputs` 并核对 MIME 与 SHA-256；工具不接受 SVG 时先真实渲染。
+3. 首张图验收后，将其作为后续图的附加风格参考；所有图仍使用同一冻结风格配置，不逐图重新推断。
+4. 候选只写 `/app/work/model_candidates/<candidate_output>`，不得直接覆盖最终图。
+5. 每次记录工具、实际模型、请求 ID（若返回）、时间、耗时、附件、提示词摘要、候选与最终路径及 SHA-256。同步更新 `/app/work/image_generation_request_ledger.json`。
+6. 模型 SVG 使用语义/拓扑审计，允许普通节点外形受控重绘；确定性转换仍使用严格几何签名。位图内部科学内容必须依靠全分辨率视觉复核。
+
+### 显式 CLI 路径
+
+仅在资源确实声明命令行接口时，按参考文档写 `image_tool_command.json`：
 
 ```bash
-python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
-  --case /input/case.json \
-  --style /app/work/style_override.json \
-  --assets-map /app/work/assets_map_adjusted.json \
-  --terms /app/work/terms.csv
+python3 /skills/weekly-skill/scripts/run_image_generation_jobs.py /input /app/output \
+  --command-file /app/work/image_tool_command.json \
+  --record-out /app/work/image_generation_record.json \
+  --work-dir /app/work --max-requests 64 --total-seconds 900
 ```
 
-### Step 3 — 独立审计与并排对照
+适配器检查空输出、未改变输出、错误文件、位图尺寸、SVG 语义、候选预览和摘要，逐次保存记录并支持 resume。完成自动检查后状态为 `AUTO_CHECKED/AWAITING_VISUAL_REVIEW`，不是最终成功。
+
+## Step 4 — 全分辨率视觉复核
+
+逐图对照原图、候选和最终预期布局，不能只查看缩小对照行。五项必须根据实际观察分别填写 JSON 布尔 `true`：
+
+- `labels_preserved`：全部文字、数字、单位、上下标和限定词；
+- `topology_preserved`：节点、连线端点、箭头方向和布局主轴；
+- `assets_preserved`：指定素材、对象映射与范围；
+- `style_consistent`：与冻结风格及已验收系列图一致；
+- `layout_clear`：无新增遮挡、裁切、溢出或不可读文字。
+
+`false`、字符串 `"false"`、缺字段、空字典均拒绝。有精确素材数量时，`asset_reviews[]` 必须逐项记录 `asset_id`、`expected_count`、`observed_count` 和 `confirmed:true`。失败时写 `VISUAL_REJECTED`，将具体原因用于下一次定向重试。
+
+## Step 5 — 提升候选、导出与独立审计
 
 ```bash
-python3 /skills/weekly-skill/scripts/render_and_audit_series.py /input /app/output \
+python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
   --case /input/case.json \
+  --image-generation-record /app/work/image_generation_record.json \
   --comparison-sheet-out /app/work/series_comparison_sheet.png
 ```
 
-审计器独立重开原始图和成品并检查：
+`build-result` 只有在 `job_id + call_id + candidate_output + final_output + sha256 + visual_review` 全部匹配时才提升候选，随后从最终 SVG 渲染 PNG、重算哈希和契约字段，并执行两次审计。状态依次为 `VISUALLY_ACCEPTED → FINAL_EXPORTED → AUDITED`；只有 `image_generation.status=completed`、契约无占位且 `audit_report.json.errors=[]` 时才可成功。
 
-- `viewBox`/尺寸、节点数、连线数、布局方向（水平/垂直）未改变；
-- 独立 raw-XML 签名逐项比较科学元素、路径/节点几何、祖先 transform、marker、文本、数字、单位、限定词与上下标；该签名不复用统一器的元素分类；
-- 成品无外部引用，SVG 自包含；
-- 普通对象调色板、描边宽度、字体族、字号、背景无离群值；语义数据色与图例色单独保留；
-- 必需素材已使用，显式数量逐图精确相等，未声明或跨范围素材会被拒绝；
-- PNG 预览存在、非空白且尺寸符合默认缩放或显式目标宽高；字体替换与文字布局警告单独列出；
-- `result.json` 的 `case_id`、`figures`、`files`、契约要求字段与文件齐全；`contract_fields_valid` 全部有效且 `contract_placeholder_fields` 为空，不把空占位当作已交付；
-- 位图或显式生图要求有真实的 `image_generation` 调用记录，输出路径与 SHA-256 一致，且每个完成调用含实际 `visual_review`；未执行或未复核时审计失败。
+独立审计包括：
 
-`errors` 非空时退出码非 0，必须修正后重跑；仅有 `warnings` 时退出码为 0，但仍需阅读并把真实限制保留在 `limitations` 中。若可用视觉工具，打开 `/app/work/series_comparison_sheet.png` 做一次原始/统一并排目视确认。
+- 严格或模型模式的科学签名、文本、类别、连接和方向；
+- `<use>` 目标、marker 本体、渐变/pattern/clip 参数、tspan 几何和素材载荷；
+- 普通角色风格、数据/图例色、素材范围/数量和位图逐资产视觉证据；
+- PNG 尺寸与同源关系、位图包装内嵌字节、文件清单哈希、Schema 和契约文件。
 
-`result.json.evidence` 分别记录原始 XML 完整性、实际渲染器、字体解析、PNG 缩放和视觉复核状态；`metric_scope` 限定启发式指标的含义。色板重合度或节点守恒率不能替代 raw-XML 签名与视觉检查。
+`file_manifest` 不包含必然失效的 `result.json` 自身哈希。结果别名只在最终序列化后复制相同字节。
 
-如对成品做了人工修订或用生图模型重生成了图稿，先写真实调用记录，再重装元数据并审计。记录只写实际调用的工具/模型和真实输出，不写凭据；`visual_review` 必须在实际目视核对后才填写：
+## Step 6 — 交付核对
 
-```json
-{
-  "tool": "实际图像工具名",
-  "model": "实际模型名或 null",
-  "calls": [{
-    "source": "figure.png",
-    "output": "figure_unified.png",
-    "status": "completed",
-    "visual_review": {
-      "labels_preserved": true,
-      "topology_preserved": true,
-      "assets_preserved": true,
-      "style_consistent": true
-    }
-  }]
-}
-```
+1. `case_id`、全部契约文件和字段一致，`contract_placeholder_fields=[]`；
+2. 每图都有真实、已验收调用，`ok=true`、`status=success`、`stage=AUDITED`；
+3. `audit_report.json.errors=[]`，对照图和逐图全分辨率证据已实际查看；
+4. 位图包装标为 `raster-only`；若要求可编辑 SVG，必须提供真实文本/节点/连线等矢量元素，包装不能通过；
+5. 无凭据、无伪造 usage/cost、无未经验证的成功声明。
 
-```bash
-python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
-  --case /input/case.json \
-  --image-generation-record /app/work/image_generation_record.json
-```
-
-没有调用记录时也可单独重建元数据：
-
-```bash
-python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
-  --case /input/case.json
-```
-
-### Step 4 — 交付前核对
-
-确认以下各项后再结束：
-
-1. `/app/output/result.json` 存在，`case_id` 与输入完全一致；
-2. `output_contract` 要求的每个文件都在 `/app/output` 下且非空；
-3. `result.json` 含全部要求字段；`contract_fields_valid` 不得有 `false`，`contract_placeholder_fields` 必须为空；若案例规定了特殊字段结构，按 `case.json`/`task.md` 的具体说明补齐，不得删除已有字段；
-4. `result.json` 的 `figures` 中每个条目指向真实的 SVG/PNG 文件；位图或显式生图任务的 `image_generation.status` 必须为 `completed`，且每个完成调用必须有实际 `visual_review`；
-5. 若任务要求 PNG 而环境无真实光栅化器，成品仍须存在，并在 `status` 与 `limitations` 中如实记录降级；不得把近似几何预览当作真实渲染；
-6. 不得在交付文件中写入账号、密码、令牌或 API Key。
-
-## 文件与参数约定
-
-- **输入目录**：默认 `/input`，包含 `case.json`、`task.md` 及图稿/素材/样式/术语文件。
-- **输出目录**：默认 `/app/output`；不得把输出写回输入目录。
-- **工作目录**：中间文件、覆盖配置、对照拼图写到 `/app/work`。
-- **默认导出名**：`unified_style.json`、`reusable_assets_map.json`、`result.json`；若 `output_contract` 指定了 `style_config.json`、`asset_mapping.json` 等文件名，脚本会同时写出对应别名文件。
-- **脚本共用参数**：`--input-dir`、`--output-dir`、`--case`、`--style`、`--assets-map`、`--terms`。
-- **资源限制**：Skill 包仅包含 UTF-8 文本文件；运行生成的图像、JSON 等产物写到 `/app/output`，不计入 Skill 文本包。
-
-## 常见错误与避免方式
-
-- 把 `reference.svg` 或素材图标误当成系列图：脚本会按案例清单、目录、名称与素材路径排除；如仍误选，在 `case.json` 的图稿清单或 `--case` 中明确。
-- 把外部图标 `<image>`/`<use>` 计入科学节点：输入阶段排除外部素材占位符，内嵌后的 `data-series-icon` 子树也不计入节点数。
-- 只改颜色却删掉箭头 marker、`stroke-dasharray`、`text-anchor` 等属性：脚本只重置填充/描边/字体相关属性，保留几何与箭头标记。
-- 位图直接复制却宣称已统一风格：位图必须走 `references/style-lock-and-imagegen-protocol.md`，没有模型接口时在 `limitations` 中如实说明。
-- `result.json` 缺少契约字段：先读 `output_contract`，再运行审计；审计会逐项报告缺失文件与字段。
+脚本约定、字段别名和限制见 `references/input-output-contract.md`。
