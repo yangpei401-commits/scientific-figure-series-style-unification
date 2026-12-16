@@ -116,22 +116,34 @@ def load_image_generation_record(path, out):
     raw = read_json(record_path)
     if not isinstance(raw, dict) or not isinstance(raw.get("calls"), list):
         raise ValueError("Image-generation record must be an object with a calls array")
+    record_version = int(raw.get("version") or 1)
     out = Path(out).resolve()
     record = {k: raw.get(k) for k in ("tool", "model", "version", "evidence_type",
                                       "model_request_count_observability")}
     record["calls"] = []
     forbidden = re.compile(r"token|secret|password|credential|api_key|apikey|authorization", re.I)
+    def has_credential_key(value):
+        if isinstance(value, dict):
+            return any(forbidden.search(str(name)) or has_credential_key(child) for name, child in value.items())
+        if isinstance(value, list):
+            return any(has_credential_key(child) for child in value)
+        return False
     for index, item in enumerate(raw["calls"]):
         if not isinstance(item, dict):
             raise ValueError(f"Image-generation call {index} is not an object")
-        if any(forbidden.search(str(name)) for name in item):
+        if has_credential_key(item):
             raise ValueError("Credential-like fields are forbidden in image-generation records")
         source, output = item.get("source"), item.get("output")
-        status = item.get("status", "completed")
+        status = item.get("status")
         if not isinstance(source, str) or not isinstance(output, str) or status not in {"completed", "failed"}:
-            raise ValueError(f"Image-generation call {index} requires source, output and valid status")
+            raise ValueError("Image-generation call requires source, output and explicit valid status")
         if status == "completed" and not (item.get("tool") or record.get("tool")):
             raise ValueError(f"Completed image-generation call {index} lacks a tool name")
+        if status == "completed" and record_version >= 2:
+            if not item.get("call_id") or not item.get("job_id"):
+                raise ValueError(f"Version-2 completed call {index} requires call_id and job_id")
+            if not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", ""))):
+                raise ValueError(f"Version-2 completed call {index} requires a SHA-256 digest")
         candidate_rel = item.get("candidate_output") or output
         candidate_path = Path(candidate_rel)
         if not candidate_path.is_absolute():
@@ -140,6 +152,8 @@ def load_image_generation_record(path, out):
                           record_path.parent / candidate_path, out / candidate_path]
             candidate_path = next((path for path in candidates if path.is_file()), candidates[0])
         final_path = inside(out, output)
+        if status == "completed" and record_version >= 2 and not candidate_path.is_file():
+            raise ValueError("Version-2 image-generation candidate is missing: " + str(candidate_rel))
         evidence_path = candidate_path if candidate_path.is_file() else final_path
         if status == "completed" and (not evidence_path.is_file() or evidence_path.stat().st_size == 0):
             raise ValueError(f"Image-generation candidate/final output missing or empty: {candidate_rel}")
@@ -161,17 +175,30 @@ def generation_call(record, source, output):
     if not record or not output:
         return None
     normalized = str(output).replace("\\", "/")
-    return next((call for call in record.get("calls", [])
+    return next((call for call in reversed(record.get("calls", []))
                  if call.get("source") == source and call.get("output") == normalized and call.get("status") == "completed"), None)
 
 
 def annotate_generation(payload, source_name, record, out, issues, base):
-    call = (generation_call(record, source_name, payload.get("png")) or
-            generation_call(record, source_name, payload.get("svg")))
+    call = None
+    review_job = None
+    stored = read_json(Path(out) / "image_generation_jobs.json", {})
+    for job in stored.get("jobs", []) if isinstance(stored, dict) else []:
+        if job.get("source") != source_name or job.get("output") not in {payload.get("svg"), payload.get("png")}:
+            continue
+        final_path = inside(out, job.get("output", ""))
+        hashes = {job.get("output"): sha256_file(final_path)} if final_path.is_file() else None
+        call = accepted_call_for_job(job, record.get("calls", []), hashes)
+        if call:
+            review_job = job
+            break
+    if call is None:
+        call = (generation_call(record, source_name, payload.get("png")) or
+                generation_call(record, source_name, payload.get("svg")))
     if call:
         payload["renderer"] = "image-generation:" + str(call.get("tool") or "external")
         payload["image_generation"] = {name: value for name, value in call.items() if name != "candidate_path"}
-        for error in validate_visual_review(call.get("visual_review")):
+        for error in validate_visual_review(call.get("visual_review"), review_job):
             issues.append(f"{source_name}: {error}")
     elif payload.get("kind") == "raster" and payload.get("preview"):
         source_path = Path(base) / payload["source_path"]
@@ -192,7 +219,8 @@ def promote_reviewed_candidates(ctx, out, record):
         return promoted, issues
     for job in manifest["jobs"]:
         calls = [call for call in record.get("calls", [])
-                 if call.get("job_id") == job.get("job_id") and call.get("status") == "completed"]
+                 if call.get("job_id") == job.get("job_id") and call.get("status") == "completed" and
+                 call.get("call_id") == job.get("derived_from_call_id")]
         if not calls:
             continue
         call = calls[-1]
@@ -222,6 +250,16 @@ def promote_reviewed_candidates(ctx, out, record):
             if source:
                 scale, _ = figure_png_scale(ctx, source["source"])
             engine, preview, notes = render_png(final_path, preview_path, scale=scale)
+            if (engine is None or not preview or engine == "geometry-fallback") and call.get("model_raster_candidate"):
+                model_preview = Path(call.get("candidate_path", "")).parent / Path(call["model_raster_candidate"]).name
+                if model_preview.is_file():
+                    shutil.copyfile(model_preview, preview_path)
+                    preview = image_info(preview_path)
+                    if preview.get("width") and not preview.get("blank"):
+                        engine = "model-raster-preview"
+                        job["preview_provenance"] = {"type": "accepted-model-raster",
+                                                     "sha256": sha256_file(model_preview),
+                                                     "source_call_id": call.get("call_id")}
             if engine is None or not preview or engine == "geometry-fallback":
                 issues.append(f"{job.get('source')}: accepted SVG lacks a verified final PNG rendering")
         else:
@@ -281,13 +319,18 @@ def build_result_from_disk(ctx, out, image_generation_record=None):
             if not preview:
                 issues.append("Missing PNG preview: " + png_rel)
             assets_used = [e.get("data-series-icon") for e in root.iter() if e.get("data-series-icon")]
+            preview_provenance = None
+            if model_call and preview and model_call.get("model_raster_sha256") == preview.get("sha256"):
+                preview_provenance = {"type": "accepted-model-raster", "source_call_id": model_call.get("call_id"),
+                                      "sha256": model_call.get("model_raster_sha256")}
             payload = {
                 "id": fig.get("id"), "source": fig_name,
                 "source_path": Path(os.path.relpath(source, ctx["base"])).as_posix(), "kind": "svg",
                 "integrity": integrity, "layout_warnings": layout_warnings,
                 "svg": svg_rel, "output_svg": svg_rel,
                 "png": png_rel if preview else None, "output_png": png_rel if preview else None,
-                "renderer": None, "render_policy": render_policy, "preview": preview, "assets": assets_used,
+                "renderer": None, "render_policy": render_policy, "preview": preview,
+                "preview_provenance": preview_provenance, "assets": assets_used,
                 "labels": after.get("labels", []), "summary": after,
                 "sha256": {"svg": sha256_file(svg_path),
                            "png": sha256_file(png_path) if preview else None},
@@ -486,20 +529,32 @@ def audit(ctx, out):
     generation = result.get("image_generation", {}) if isinstance(result, dict) else {}
     if generation.get("required") and generation.get("status") != "completed":
         errors.append("Required image generation/edit is incomplete: " + str(generation.get("status")))
+    accepted_call_ids = set()
+    known_job_ids = {job.get("job_id") for job in generation.get("jobs", []) if isinstance(job, dict)}
     for job in generation.get("jobs", []) if isinstance(generation.get("jobs"), list) else []:
         output_path = inside(out, job.get("output", ""))
         final_hashes = {job.get("output"): sha256_file(output_path)} if output_path.is_file() else None
-        if not accepted_call_for_job(job, generation.get("calls", []), final_hashes):
+        accepted = accepted_call_for_job(job, generation.get("calls", []), final_hashes)
+        if not accepted:
             errors.append(f"{job.get('source')}: no accepted call exactly matches job/candidate/final/hash/visual review")
+        else:
+            accepted_call_ids.add(accepted.get("call_id"))
+    # Historical failed/superseded/visual-rejected calls must not invalidate the accepted retry.
     for call in generation.get("calls", []) if isinstance(generation.get("calls"), list) else []:
-        if isinstance(call, dict) and call.get("status") == "completed":
-            output_rel = call.get("output")
-            try:
-                output_path = inside(out, output_rel)
-                if not output_path.is_file() or sha256_file(output_path) != call.get("sha256"):
-                    errors.append("Image-generation output missing or digest changed: " + str(output_rel))
-            except Exception as exc:
-                errors.append("Invalid image-generation output reference: " + str(exc))
+        if not isinstance(call, dict) or call.get("status") != "completed":
+            continue
+        if call.get("call_id") not in accepted_call_ids:
+            if call.get("job_id") in known_job_ids:
+                continue
+            errors.append("Completed image-generation call is not bound to a declared job: " + str(call.get("call_id")))
+            continue
+        output_rel = call.get("output")
+        try:
+            output_path = inside(out, output_rel)
+            if not output_path.is_file() or sha256_file(output_path) != call.get("sha256"):
+                errors.append("Accepted image-generation output missing or digest changed: " + str(output_rel))
+        except Exception as exc:
+            errors.append("Invalid image-generation output reference: " + str(exc))
     # Evaluate each figure.
     style = ctx["style"]
     assets = ctx["assets"]
@@ -545,15 +600,18 @@ def audit(ctx, out):
                     errors.append(f"{fig_name}: connector/arrow geometry changed")
                 replacer = build_term_replacer(ctx["terms"])
                 expected_labels = [replacer(label) for label in before.get("labels", [])]
-                if expected_labels != after.get("labels", []):
+                labels_match = (sorted(expected_labels) == sorted(after.get("labels", [])) if model_call
+                                else expected_labels == after.get("labels", []))
+                if not labels_match:
                     errors.append(f"{fig_name}: scientific text or qualifiers changed")
                 outliers = style_outliers(actual_root, style, original_root)
                 if outliers:
                     errors.append(f"{fig_name}: style outliers: " + ", ".join(outliers[:20]))
-                # Check fresh deterministic transform matches output (warning only, allows manual improvements).
-                fresh, _, _ = transform_svg(source, style, assets, ctx["terms"], fig_name, [])
-                if tree_signature(fresh) != tree_signature(actual_root):
-                    warnings.append(f"{fig_name}: output SVG differs from fresh deterministic transform (manual edit or renderer variation)")
+                if not model_call:
+                    # Only deterministic/manual non-model output should resemble a fresh transform.
+                    fresh, _, _ = transform_svg(source, style, assets, ctx["terms"], fig_name, [])
+                    if tree_signature(fresh) != tree_signature(actual_root):
+                        warnings.append(f"{fig_name}: output SVG differs from fresh deterministic transform (manual edit or renderer variation)")
                 actual_assets = [e.get("data-series-icon") for e in actual_root.iter() if e.get("data-series-icon")]
                 used_assets.update(actual_assets)
                 report["assets"] = actual_assets
@@ -586,6 +644,10 @@ def audit(ctx, out):
                         errors.append(f"{fig_name}: PNG height {preview.get('height')} != requested {round(target_height)}")
                     if row and isinstance(row.get("preview"), dict) and row["preview"].get("sha256") != preview.get("sha256"):
                         errors.append(f"{fig_name}: result.figures preview digest mismatch")
+                    if row and row.get("preview_provenance", {}) is not None:
+                        provenance = row.get("preview_provenance", {})
+                        if provenance.get("type") == "accepted-model-raster" and provenance.get("sha256") != preview.get("sha256"):
+                            errors.append(f"{fig_name}: model-raster preview provenance digest mismatch")
                     if row and row.get("renderer") in {None, "geometry-fallback"}:
                         warnings.append(f"{fig_name}: preview rendered by {row.get('renderer')}; verify visually")
             else:
@@ -600,8 +662,16 @@ def audit(ctx, out):
                     report["after"] = output_info
                     if output_info.get("blank"):
                         errors.append(f"{fig_name}: blank output raster")
-                    if (original_info.get("width"), original_info.get("height")) != (output_info.get("width"), output_info.get("height")):
-                        errors.append(f"{fig_name}: raster dimensions changed")
+                    raster_job = next((item for item in generation.get("jobs", [])
+                                       if item.get("source") == fig_name and item.get("output") == png_rel), {})
+                    expected_width = round(raster_job["target_width"]) if raster_job.get("target_width") else original_info.get("width")
+                    expected_height = round(raster_job["target_height"]) if raster_job.get("target_height") else original_info.get("height")
+                    if raster_job.get("target_width") and not raster_job.get("target_height") and original_info.get("width"):
+                        expected_height = round(original_info.get("height") * raster_job["target_width"] / original_info["width"])
+                    if raster_job.get("target_height") and not raster_job.get("target_width") and original_info.get("height"):
+                        expected_width = round(original_info.get("width") * raster_job["target_height"] / original_info["height"])
+                    if (output_info.get("width"), output_info.get("height")) != (expected_width, expected_height):
+                        errors.append(f"{fig_name}: raster dimensions {(output_info.get('width'), output_info.get('height'))} != target {(expected_width, expected_height)}")
                     call = generation_call(generation, fig_name, png_rel)
                     unchanged = original_info.get("sha256") == output_info.get("sha256")
                     if unchanged:
