@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from series_core import XLINK_HREF, build_term_replacer, cascade, local, parse_svg, svg_info
+from series_core import XLINK_HREF, _flatten_path, build_term_replacer, cascade, local, parse_svg, svg_info
 
 GEOMETRY_ATTRS = (
     "d", "points", "x", "y", "x1", "x2", "y1", "y2", "cx", "cy", "r", "rx", "ry",
@@ -257,6 +257,26 @@ def _digest(value):
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def visual_review_targets(root):
+    """Serializable per-object/per-connector targets; never an approval decision."""
+    objects = []
+    connectors = []
+    for element, _ancestors, _own, effective in cascade(root):
+        if not is_scientific_element(element, effective):
+            continue
+        connector = connector_key(element)
+        if connector:
+            connectors.append(connector)
+            continue
+        identity = _object_key(element)
+        if identity:
+            objects.append({"object_key": identity,
+                            "category": element.get("data-category") or element.get("data-series") or
+                                        element.get("data-group") or element.get("data-type"),
+                            "normalized_geometry": geom(element)})
+    return {"labels": scientific_texts(root), "objects": objects, "connectors": connectors}
+
+
 def integrity_report(original_root, output_root, assets=(), terms=None, mode="strict"):
     if mode == "model":
         return semantic_integrity_report(original_root, output_root, assets, terms)
@@ -275,51 +295,119 @@ def integrity_report(original_root, output_root, assets=(), terms=None, mode="st
 
 
 def semantic_integrity_report(original_root, output_root, assets=(), terms=None):
-    """Model-candidate audit: allow shape redraws but preserve scientific semantics/topology."""
+    """Model-candidate audit: ignore serializer IDs, preserve scientific identity and topology.
+
+    Ordinary XML ids and element ordering are not scientific identifiers. Explicit data-*
+    relations and normalized connector endpoints are authoritative; heuristic node counts
+    are reported as warnings because a legal shape redraw can change tag-level counts.
+    """
     replacer = build_term_replacer(terms or {})
     before_info, after_info = svg_info(original_root), svg_info(output_root)
 
+    def normalized_text(value):
+        return " ".join(str(value).split()) if value is not None else ""
+
+    def object_key(element):
+        for name in ("data-object", "data-node", "data-label", "data-name", "aria-label", "label"):
+            value = element.get(name)
+            if value:
+                return normalized_text(value)
+        return None
+
+    def connector_endpoints(element, root, computed):
+        tag = local(element.tag)
+        try:
+            if tag == "line":
+                return ((float(element.get("x1", "0")), float(element.get("y1", "0"))),
+                        (float(element.get("x2", "0")), float(element.get("y2", "0"))))
+            values = element.get("points", "") if tag in {"polyline", "polygon"} else ""
+            if values:
+                numbers = [float(value) for value in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", values)]
+                points = list(zip(numbers[::2], numbers[1::2]))
+                return (points[0], points[-1]) if len(points) > 1 else None
+            if tag == "path":
+                if _value(element, "transform", computed):
+                    return None
+                paths = _flatten_path(element.get("d", ""))
+                points = next((part for part in paths if len(part) > 1), None)
+                return (points[0], points[-1]) if points else None
+        except (ValueError, TypeError, IndexError):
+            return None
+        return None
+
+    def normalized_endpoints(endpoints, root):
+        if not endpoints:
+            return None
+        values = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", root.get("viewBox", ""))
+        if len(values) == 4:
+            _, _, width, height = map(float, values)
+        else:
+            width, height = 1000.0, 1000.0
+        width, height = max(abs(width), 1.0), max(abs(height), 1.0)
+        return tuple((round(point[0] / width, 2), round(point[1] / height, 2)) for point in endpoints)
+
     def semantics(root, replacer_for_text):
-        texts = [replacer_for_text("".join(element.itertext())) for element in root.iter()
-                 if local(element.tag) == "text" and not element.get("data-series-icon")]
-        connectors = []
-        node_ids = []
-        categories = []
+        texts = sorted(normalized_text(replacer_for_text("".join(element.itertext())))
+                       for element in root.iter()
+                       if local(element.tag) == "text" and not element.get("data-series-icon"))
+        explicit_connectors, geometric_connectors = [], []
+        node_keys, categories, category_bindings = [], [], []
         computed = _computed(root)
         for element in root.iter():
             if element.get("data-series-icon"):
                 continue
             tag = local(element.tag)
-            role = element.get("data-role", "") + " " + element.get("class", "") + " " + element.get("id", "")
-            if tag in {"path", "line", "polyline", "polygon"} and (
-                    any(_value(element, name, computed) for name in ("marker-start", "marker-mid", "marker-end", "data-from", "data-to")) or
-                    re.search(r"\b(?:edge|connector|arrow|relation)\b", role, re.I)):
-                connectors.append((element.get("id", ""), _value(element, "data-from", computed),
-                                   _value(element, "data-to", computed),
-                                   bool(_value(element, "marker-start", computed)),
-                                   bool(_value(element, "marker-end", computed))))
-            if element.get("id") and re.search(r"\b(?:node|step|stage|cell|module|process)\b", role, re.I):
-                node_ids.append(element.get("id"))
-            if element.get("data-category"):
-                categories.append(element.get("data-category"))
-        return {"texts": texts, "connectors": connectors, "node_ids": sorted(node_ids),
-                "categories": sorted(categories)}
+            role = " ".join(element.get(name, "") for name in ("data-role", "class", "id"))
+            is_connector = tag in {"path", "line", "polyline", "polygon"} and (
+                any(_value(element, name, computed) for name in ("marker-start", "marker-mid", "marker-end", "data-from", "data-to")) or
+                re.search(r"\b(?:edge|connector|arrow|relation)\b", role, re.I))
+            if is_connector:
+                start, end = _value(element, "data-from", computed), _value(element, "data-to", computed)
+                arrows = (bool(_value(element, "marker-start", computed)),
+                          bool(_value(element, "marker-end", computed)))
+                if start or end:
+                    explicit_connectors.append((normalized_text(start), normalized_text(end), arrows))
+                else:
+                    geometric_connectors.append((normalized_endpoints(connector_endpoints(element, root, computed), root), arrows))
+            key = object_key(element)
+            if key and (element.get("data-node") is not None or element.get("data-object") is not None or
+                        re.search(r"\b(?:node|step|stage|cell|module|process)\b", role, re.I)):
+                node_keys.append(key)
+            category = element.get("data-category")
+            if category:
+                categories.append(category)
+                if key:
+                    category_bindings.append((key, category))
+        return {"texts": texts,
+                "explicit_connectors": sorted(explicit_connectors),
+                "geometric_connectors": sorted(geometric_connectors, key=lambda item: repr(item)),
+                "node_keys": sorted(node_keys), "categories": sorted(categories),
+                "category_bindings": sorted(category_bindings)}
 
     before = semantics(original_root, replacer)
     after = semantics(output_root, lambda text: text)
-    errors = []
-    for field in ("texts", "connectors", "node_ids", "categories"):
+    errors, warnings = [], []
+    for field in ("texts", "explicit_connectors", "node_keys", "categories", "category_bindings"):
         if before[field] != after[field]:
             errors.append(f"model scientific semantics changed: {field}")
-    for field in ("node_count", "edge_count", "direction"):
-        if before_info.get(field) != after_info.get(field):
-            errors.append(f"model structure changed: {field} ({before_info.get(field)!r} -> {after_info.get(field)!r})")
+    if before["explicit_connectors"] or after["explicit_connectors"]:
+        if before["geometric_connectors"] != after["geometric_connectors"]:
+            errors.append("model scientific semantics changed: auxiliary geometric connectors")
+    elif before["geometric_connectors"] != after["geometric_connectors"]:
+        errors.append("model connector endpoints or arrow direction changed")
+    if len(before["explicit_connectors"]) + len(before["geometric_connectors"]) != len(after["explicit_connectors"]) + len(after["geometric_connectors"]):
+        errors.append("model connector count changed")
+    if not before["node_keys"] and before_info.get("node_count") != after_info.get("node_count"):
+        warnings.append(f"Heuristic node count changed under model redraw: {before_info.get('node_count')} -> {after_info.get('node_count')}; visual verification required")
+    before_direction, after_direction = before_info.get("direction"), after_info.get("direction")
+    if before_direction in {"horizontal", "vertical"} and after_direction in {"horizontal", "vertical"} and before_direction != after_direction:
+        errors.append(f"model layout direction changed: {before_direction} -> {after_direction}")
     embedded = embedded_asset_report(output_root, assets)
     errors.extend(embedded["errors"])
-    return {"ok": not errors, "errors": errors, "before": before, "after": after,
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "before": before, "after": after,
             "embedded_assets": embedded,
             "scientific_element_count_before": before_info.get("node_count"),
             "scientific_element_count_after": after_info.get("node_count"),
             "signature_sha256_before": _digest(before), "signature_sha256_after": _digest(after),
-            "method": "model semantic/topology/text audit; controlled shape redraw allowed",
-            "evidence_level": "XML semantic and heuristic structure checks; visual review required"}
+            "method": "model semantic identity/topology/text audit; serializer IDs ignored; controlled shape redraw allowed",
+            "evidence_level": "XML semantics and normalized endpoints; heuristic node differences are warnings; visual review required"}
