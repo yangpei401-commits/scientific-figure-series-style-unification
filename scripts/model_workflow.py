@@ -120,13 +120,20 @@ def file_attachment(path, role, asset_id=None):
     return record
 
 
-def materialize_asset(asset, work_dir):
+def materialize_asset(asset, work_dir, base=None):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     asset_id = str(asset.get("id", "asset"))
-    if asset.get("source_file") and Path(asset["source_file"]).is_file():
-        return file_attachment(asset["source_file"], "asset", asset_id)
+    source_file = asset.get("source_file")
+    if source_file:
+        source_path = Path(source_file)
+        if not source_path.is_absolute() and base is not None:
+            source_path = Path(base) / source_path
+        if source_path.is_file():
+            return file_attachment(source_path, "asset", asset_id)
     stem = safe_stem(asset_id)
+    identity = hashlib.sha256((asset_id + "\0" + str(asset.get("sha256", ""))).encode("utf-8")).hexdigest()[:12]
+    stem = f"{stem}-{identity}"
     if asset.get("source_svg"):
         path = work_dir / f"{stem}.svg"
         payload = str(asset["source_svg"]).encode("utf-8")
@@ -152,6 +159,7 @@ def materialize_asset(asset, work_dir):
 def materialize_job_attachments(job, work_dir, base=None):
     attachments = []
     for field, role in (("input", "source"), ("reference", "style_reference"),
+                        ("series_style_reference", "accepted_series_reference"),
                         ("deterministic_baseline", "deterministic_baseline")):
         value = job.get(field)
         if value:
@@ -160,8 +168,14 @@ def materialize_job_attachments(job, work_dir, base=None):
                 path = Path(base) / path
             if path.is_file():
                 attachments.append(file_attachment(path, role))
+    for value in job.get("additional_references", []):
+        path = Path(value)
+        if not path.is_absolute() and base is not None:
+            path = Path(base) / path
+        if path.is_file():
+            attachments.append(file_attachment(path, "additional_style_reference"))
     for asset in job.get("asset_requirements", job.get("assets", [])):
-        attachments.append(materialize_asset(asset, Path(work_dir) / "model_inputs"))
+        attachments.append(materialize_asset(asset, Path(work_dir) / "model_inputs", base))
     job["attachments"] = attachments
     job["attachment_manifest_sha256"] = hashlib.sha256(json.dumps(
         attachments, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -178,6 +192,11 @@ def build_model_prompt(job):
                                                 "viewBox", "layout_constraints") if job.get(key) not in (None, "", [], {})}
     if structure:
         lines.append("Structure and topology constraints: " + json.dumps(structure, ensure_ascii=False))
+    checklist = job.get("review_checklist", {})
+    scientific_targets = {key: checklist.get(key) for key in ("objects", "connectors") if checklist.get(key)}
+    if scientific_targets:
+        lines.append("Scientific object identities, categories and connector endpoints: " +
+                     json.dumps(scientific_targets, ensure_ascii=False, sort_keys=True))
     requirements = job.get("asset_requirements", [])
     for asset in requirements:
         lines.append(json.dumps({"object": asset.get("target_object", asset.get("id")),
@@ -207,13 +226,28 @@ def validate_visual_review(review, job=None):
         if not isinstance(observations, list):
             errors.append("visual_review.asset_reviews must record each required asset")
         else:
-            by_id = {item.get("asset_id"): item for item in observations if isinstance(item, dict)}
+            by_id = {}
+            duplicate_ids = set()
+            for item in observations:
+                if not isinstance(item, dict):
+                    continue
+                asset_id = item.get("asset_id")
+                if asset_id in by_id:
+                    duplicate_ids.add(asset_id)
+                by_id[asset_id] = item
+            for asset_id in sorted(duplicate_ids, key=str):
+                errors.append(f"duplicate visual asset review: {asset_id}")
+            for asset_id in sorted(set(by_id) - set(required_assets), key=str):
+                errors.append(f"unexpected visual asset review: {asset_id}")
             for asset_id, expected in required_assets.items():
                 item = by_id.get(asset_id)
                 if not isinstance(item, dict):
                     errors.append(f"missing visual asset review: {asset_id}")
                 elif item.get("confirmed") is not True or type(item.get("confirmed")) is not bool:
                     errors.append(f"visual asset review not explicitly confirmed: {asset_id}")
+                elif (type(expected) is not int or type(item.get("observed_count")) is not int or
+                      type(item.get("expected_count")) is not int):
+                    errors.append(f"visual asset counts must be JSON integers: {asset_id}")
                 elif item.get("observed_count") != expected or item.get("expected_count") != expected:
                     errors.append(f"visual asset count mismatch: {asset_id}")
     return errors
@@ -237,11 +271,32 @@ def finish_call_record(call, status, **fields):
     return call
 
 
+def apply_visual_review(job, call, review):
+    """Bind a real review to a call and expose a retryable state on rejection."""
+    errors = validate_visual_review(review, job)
+    call["visual_review"] = review
+    call["review_errors"] = errors
+    call["visual_review_evidence"] = {"candidate_sha256": call.get("sha256"),
+                                      "reviewed_at": datetime.now(timezone.utc).isoformat(),
+                                      "observation_source": "externally_supplied_visual_review"}
+    if errors:
+        job["state"] = "VISUAL_REJECTED"
+        job["next_action"] = "targeted_retry_with_review_causes"
+        job["derived_from_call_id"] = None
+        job["last_review_errors"] = errors
+    else:
+        job["state"] = "VISUALLY_ACCEPTED"
+        job["next_action"] = "promote_exact_candidate"
+        job["derived_from_call_id"] = call.get("call_id")
+        job.pop("last_review_errors", None)
+    return errors
+
+
 def accepted_call_for_job(job, calls, final_hashes=None):
     errors = []
     matches = []
     for call in calls:
-        if call.get("job_id") != job.get("job_id") or call.get("status") != "completed":
+        if not call.get("call_id") or call.get("job_id") != job.get("job_id") or call.get("status") != "completed":
             continue
         if call.get("candidate_output") != job.get("candidate_output", job.get("output")):
             continue
@@ -282,9 +337,11 @@ class RequestLedger:
         self.data.setdefault("events", [])
         self.data.setdefault("request_count", 0)
         self.data.setdefault("elapsed_seconds", 0.0)
+        self.data.setdefault("started_wall_time", time.time())
         self.max_requests = int(max_requests)
         self.started = time.monotonic()
-        self.deadline = self.started + max(0.0, float(total_seconds) - float(self.data["elapsed_seconds"]))
+        remaining_wall = max(0.0, float(total_seconds) - (time.time() - float(self.data["started_wall_time"])))
+        self.deadline = self.started + remaining_wall
         self.reserve_seconds = float(reserve_seconds)
 
     def remaining_seconds(self):
@@ -304,9 +361,13 @@ class RequestLedger:
         return event
 
     def after_call(self, event, status, request_count_observed=None):
+        if event.get("event") == "call_finished":
+            return
         event.update({"event": "call_finished", "status": status, "finished_time": time.time(),
                       "request_count_observed": request_count_observed})
         self.data["elapsed_seconds"] = float(self.data.get("elapsed_seconds", 0.0)) + max(0.0, time.time() - event["time"])
+        if type(request_count_observed) is int and request_count_observed > 1:
+            self.data["request_count"] += request_count_observed - 1
         self.save()
 
     def save(self):
