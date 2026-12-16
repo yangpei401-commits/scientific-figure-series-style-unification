@@ -13,6 +13,8 @@ and warnings are reported while returning 0.
 import argparse
 import json
 import os
+import re
+import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -23,12 +25,13 @@ sys.dont_write_bytecode = True
 from series_case import collect_required_fields, collect_required_files, load_context
 from series_core import (
     SHAPES, TEXT, build_term_replacer, cascade, check_links, inside, is_background, is_edge,
-    is_visible_row, key, local, normalize_color, number, parse_svg, png_info, read_json,
-    render_png, semantic_role, preserved_semantic_colors, sha256_file, svg_info, text_layout_warnings, transform_svg, write_json,
+    is_visible_row, key, local, normalize_color, number, parse_svg, png_info, image_info, read_json,
+    render_png, semantic_role, preserved_semantic_colors, sha256_file, svg_info, text_layout_warnings, transform_svg, write_json, raster_wrapper_svg,
 )
 from science_integrity import integrity_report
+from model_workflow import accepted_call_for_job, validate_visual_review
 from unify_svg_series import (
-    apply_contract_fields, build_result, compute_metrics, figure_png_scale, jsonable_assets, validate_result_schema,
+    apply_contract_fields, build_result, compute_metrics, editable_svg_required, figure_png_scale, jsonable_assets, validate_result_schema,
     write_configs,
 )
 
@@ -85,6 +88,8 @@ def style_outliers(root, style, original_root=None):
                 if str(effective.get("font-family")).strip() != str(style.get("font_family")).strip():
                     problems.append("font-family=" + str(effective.get("font-family")))
                 size = str(effective.get("font-size")).strip()
+                if (tag == "tspan" and (element.get("baseline-shift") or effective.get("baseline-shift"))) or element.get("data-font-scale"):
+                    continue
                 if size not in font_sizes and abs(number(size) - number(style.get("font_size"))) > 1e-6:
                     problems.append("font-size=" + size)
         for prop in ("stop-color", "background", "background-color", "color", "flood-color"):
@@ -104,38 +109,50 @@ def output_files_from_result(result):
 
 
 def load_image_generation_record(path, out):
-    """Validate a credential-free record of actual external image-edit calls."""
+    """Validate credential-free calls and bind them to existing candidate/final bytes."""
     if not path:
         return None
-    raw = read_json(Path(path))
+    record_path = Path(path).resolve()
+    raw = read_json(record_path)
     if not isinstance(raw, dict) or not isinstance(raw.get("calls"), list):
         raise ValueError("Image-generation record must be an object with a calls array")
     out = Path(out).resolve()
-    record = {"tool": raw.get("tool"), "model": raw.get("model"), "calls": []}
+    record = {k: raw.get(k) for k in ("tool", "model", "version", "evidence_type",
+                                      "model_request_count_observability")}
+    record["calls"] = []
+    forbidden = re.compile(r"token|secret|password|credential|api_key|apikey|authorization", re.I)
     for index, item in enumerate(raw["calls"]):
         if not isinstance(item, dict):
             raise ValueError(f"Image-generation call {index} is not an object")
-        for name in item:
-            if any(word in str(name).casefold() for word in ("token", "secret", "password", "credential", "api_key", "apikey")):
-                raise ValueError("Credential-like fields are forbidden in image-generation records")
+        if any(forbidden.search(str(name)) for name in item):
+            raise ValueError("Credential-like fields are forbidden in image-generation records")
         source, output = item.get("source"), item.get("output")
         status = item.get("status", "completed")
         if not isinstance(source, str) or not isinstance(output, str) or status not in {"completed", "failed"}:
             raise ValueError(f"Image-generation call {index} requires source, output and valid status")
-        output_path = inside(out, output)
-        if status == "completed":
-            if not item.get("tool") and not record.get("tool"):
-                raise ValueError(f"Completed image-generation call {index} lacks a tool name")
-            if not output_path.is_file() or output_path.stat().st_size == 0:
-                raise ValueError(f"Image-generation output missing or empty: {output}")
-        actual_sha = sha256_file(output_path) if output_path.is_file() else None
-        if item.get("sha256") and item["sha256"] != actual_sha:
-            raise ValueError(f"Image-generation output digest mismatch: {output}")
-        call = {"source": source, "output": output.replace("\\", "/"), "status": status,
-                "tool": item.get("tool") or record.get("tool"), "model": item.get("model") or record.get("model"),
-                "sha256": actual_sha}
-        if isinstance(item.get("visual_review"), dict):
-            call["visual_review"] = {str(k): bool(v) for k, v in item["visual_review"].items()}
+        if status == "completed" and not (item.get("tool") or record.get("tool")):
+            raise ValueError(f"Completed image-generation call {index} lacks a tool name")
+        candidate_rel = item.get("candidate_output") or output
+        candidate_path = Path(candidate_rel)
+        if not candidate_path.is_absolute():
+            candidates = [out.parent / "work" / "model_candidates" / candidate_path,
+                          record_path.parent / "model_candidates" / candidate_path,
+                          record_path.parent / candidate_path, out / candidate_path]
+            candidate_path = next((path for path in candidates if path.is_file()), candidates[0])
+        final_path = inside(out, output)
+        evidence_path = candidate_path if candidate_path.is_file() else final_path
+        if status == "completed" and (not evidence_path.is_file() or evidence_path.stat().st_size == 0):
+            raise ValueError(f"Image-generation candidate/final output missing or empty: {candidate_rel}")
+        actual_sha = sha256_file(evidence_path) if evidence_path.is_file() else None
+        if status == "completed" and item.get("sha256") != actual_sha:
+            raise ValueError(f"Image-generation output digest mismatch: {candidate_rel}")
+        call = dict(item)
+        call.update({"source": source, "output": output.replace("\\", "/"), "status": status,
+                     "candidate_output": str(candidate_rel).replace("\\", "/"),
+                     "final_output": str(item.get("final_output") or output).replace("\\", "/"),
+                     "tool": item.get("tool") or record.get("tool"),
+                     "model": item.get("model") or record.get("model"), "sha256": actual_sha,
+                     "candidate_path": str(evidence_path)})
         record["calls"].append(call)
     return record
 
@@ -153,9 +170,9 @@ def annotate_generation(payload, source_name, record, out, issues, base):
             generation_call(record, source_name, payload.get("svg")))
     if call:
         payload["renderer"] = "image-generation:" + str(call.get("tool") or "external")
-        payload["image_generation"] = call
-        if not call.get("visual_review"):
-            issues.append(f"{source_name}: image-generated output still requires visual scientific-content review")
+        payload["image_generation"] = {name: value for name, value in call.items() if name != "candidate_path"}
+        for error in validate_visual_review(call.get("visual_review")):
+            issues.append(f"{source_name}: {error}")
     elif payload.get("kind") == "raster" and payload.get("preview"):
         source_path = Path(base) / payload["source_path"]
         if source_path.is_file() and payload["preview"].get("sha256") != sha256_file(source_path):
@@ -164,12 +181,71 @@ def annotate_generation(payload, source_name, record, out, issues, base):
     return payload
 
 
+def promote_reviewed_candidates(ctx, out, record):
+    """Promote only fully reviewed candidates; return promoted sources and issues."""
+    out = Path(out)
+    issues = []
+    promoted = []
+    jobs_path = out / "image_generation_jobs.json"
+    manifest = read_json(jobs_path, {}) if jobs_path.is_file() else {}
+    if not record or not isinstance(manifest.get("jobs"), list):
+        return promoted, issues
+    for job in manifest["jobs"]:
+        calls = [call for call in record.get("calls", [])
+                 if call.get("job_id") == job.get("job_id") and call.get("status") == "completed"]
+        if not calls:
+            continue
+        call = calls[-1]
+        candidate = Path(call.get("candidate_path", ""))
+        review_errors = validate_visual_review(call.get("visual_review"), job)
+        if review_errors:
+            issues.extend(f"{job.get('source')}: {error}" for error in review_errors)
+            continue
+        if not candidate.is_file() or call.get("final_output") != job.get("output"):
+            issues.append(f"{job.get('source')}: candidate/final lineage mismatch")
+            continue
+        digest = sha256_file(candidate)
+        if digest != call.get("sha256") or digest != job.get("output_sha256"):
+            issues.append(f"{job.get('source')}: candidate digest changed before promotion")
+            continue
+        if job.get("derived_from_call_id") != call.get("call_id"):
+            issues.append(f"{job.get('source')}: call lineage mismatch")
+            continue
+        final_path = inside(out, job["output"])
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(candidate, final_path)
+        if job.get("kind") == "svg":
+            preview_rel = job.get("preview") or str(Path(job["output"]).with_suffix(".png"))
+            preview_path = inside(out, preview_rel)
+            scale = 2.0
+            source = next((fig for fig in ctx["figures"] if fig["source_name"] == job.get("source")), None)
+            if source:
+                scale, _ = figure_png_scale(ctx, source["source"])
+            engine, preview, notes = render_png(final_path, preview_path, scale=scale)
+            if engine is None or not preview or engine == "geometry-fallback":
+                issues.append(f"{job.get('source')}: accepted SVG lacks a verified final PNG rendering")
+        else:
+            source = next((fig for fig in ctx["figures"] if fig["source_name"] == job.get("source")), None)
+            if source:
+                wrapper = ctx["plan"].get(source["source"], {}).get("svg")
+                if wrapper:
+                    wrapper_path = inside(out, wrapper)
+                    wrapper_path.parent.mkdir(parents=True, exist_ok=True)
+                    ET.ElementTree(raster_wrapper_svg(final_path)).write(wrapper_path, encoding="utf-8", xml_declaration=True)
+        job.update({"state": "VISUALLY_ACCEPTED", "status": "VISUALLY_ACCEPTED",
+                    "next_action": "final_export_audit", "output_sha256": digest})
+        promoted.append(job.get("source"))
+    write_json(jobs_path, manifest)
+    return promoted, issues
+
+
 def build_result_from_disk(ctx, out, image_generation_record=None):
     out = Path(out).resolve()
     style = ctx["style"]
     assets_record = jsonable_assets(ctx["assets"], ctx["base"])
     config_names = write_configs(ctx, out, style, assets_record, ctx.get("required_files", []))
-    issues = list(ctx.get("warnings", []))
+    promoted, promotion_issues = promote_reviewed_candidates(ctx, out, image_generation_record)
+    issues = list(ctx.get("warnings", [])) + promotion_issues
     figures_payload = []
     figure_meta = []
     before_infos = []
@@ -190,7 +266,9 @@ def build_result_from_disk(ctx, out, image_generation_record=None):
                 after_infos.append(None)
                 continue
             root = parse_svg(svg_path.read_bytes())
-            integrity = integrity_report(parse_svg(source.read_bytes()), root, ctx["assets"], ctx["terms"])
+            model_call = generation_call(image_generation_record, fig_name, svg_rel)
+            integrity = integrity_report(parse_svg(source.read_bytes()), root, ctx["assets"], ctx["terms"],
+                                         mode="model" if model_call else "strict")
             layout_warnings = text_layout_warnings(root, ctx.get("font"))
             issues.extend(f"{fig_name}: {message}" for message in integrity["errors"] + layout_warnings)
             after = svg_info(root)
@@ -233,16 +311,32 @@ def build_result_from_disk(ctx, out, image_generation_record=None):
             if entry.get("svg") and inside(out, entry["svg"]).is_file():
                 payload["svg"] = entry["svg"]
                 payload["output_svg"] = entry["svg"]
-                payload["sha256"]["svg"] = sha256_file(inside(out, entry["svg"]))
+                wrapper_path = inside(out, entry["svg"])
+                payload["sha256"]["svg"] = sha256_file(wrapper_path)
+                wrapper_root = parse_svg(wrapper_path.read_bytes())
+                if wrapper_root.get("data-series-raster-wrapper"):
+                    payload["svg_editability"] = "raster_wrapper_not_editable"
+                    if editable_svg_required(ctx, fig):
+                        issues.append(f"{fig_name}: editable SVG required; raster wrapper is not acceptable")
             figures_payload.append(annotate_generation(payload, fig_name, image_generation_record, out, issues, ctx["base"]))
             figure_meta.append({"source": fig_name, "kind": "raster", **{k: payload.get(k) for k in ("svg", "png")}})
             before_infos.append(None)
             after_infos.append(None)
     metrics = compute_metrics(before_infos, after_infos, ctx["terms"])
+    result_record = None
+    if image_generation_record is not None:
+        result_record = {name: value for name, value in image_generation_record.items() if name != "calls"}
+        result_record["calls"] = [{name: value for name, value in call.items() if name != "candidate_path"}
+                                  for call in image_generation_record.get("calls", [])]
     result = build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs,
                           style, assets_record, config_names, metrics,
-                          image_generation_record=image_generation_record)
+                          image_generation_record=result_record)
     write_json(out / "result.json", result)
+    for rel in ctx.get("required_files", []):
+        if rel.lower().endswith(".json") and Path(rel).name.casefold() != "result.json" and "result" in rel.lower():
+            destination = inside(out, rel)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(out / "result.json", destination)
     return result
 
 
@@ -393,10 +487,10 @@ def audit(ctx, out):
     if generation.get("required") and generation.get("status") != "completed":
         errors.append("Required image generation/edit is incomplete: " + str(generation.get("status")))
     for job in generation.get("jobs", []) if isinstance(generation.get("jobs"), list) else []:
-        call = next((item for item in generation.get("calls", []) if item.get("source") == job.get("source") and
-                     item.get("output") == job.get("output") and item.get("status") == "completed"), None)
-        if call and not call.get("visual_review"):
-            errors.append(f"{job.get('source')}: completed image generation has no visual review")
+        output_path = inside(out, job.get("output", ""))
+        final_hashes = {job.get("output"): sha256_file(output_path)} if output_path.is_file() else None
+        if not accepted_call_for_job(job, generation.get("calls", []), final_hashes):
+            errors.append(f"{job.get('source')}: no accepted call exactly matches job/candidate/final/hash/visual review")
     for call in generation.get("calls", []) if isinstance(generation.get("calls"), list) else []:
         if isinstance(call, dict) and call.get("status") == "completed":
             output_rel = call.get("output")
@@ -428,7 +522,9 @@ def audit(ctx, out):
                     continue
                 original_root = parse_svg(source.read_bytes())
                 actual_root = parse_svg(svg_path.read_bytes())
-                integrity = integrity_report(original_root, actual_root, assets, ctx["terms"])
+                model_call = generation_call({"calls": generation.get("calls", [])}, fig_name, svg_rel)
+                integrity = integrity_report(original_root, actual_root, assets, ctx["terms"],
+                                             mode="model" if model_call else "strict")
                 report["integrity"] = integrity
                 layout_warnings = text_layout_warnings(actual_root, ctx.get("font"))
                 report["layout_warnings"] = layout_warnings
@@ -441,9 +537,11 @@ def audit(ctx, out):
                 report["before"] = {k: before.get(k) for k in ("node_count", "edge_count", "direction", "viewBox", "width", "height")}
                 report["after"] = {k: after.get(k) for k in ("node_count", "edge_count", "direction", "viewBox", "width", "height")}
                 for field in ("viewBox", "width", "height", "node_count", "edge_count", "direction"):
+                    if model_call and field in {"node_count", "edge_count", "direction"}:
+                        continue
                     if before.get(field) != after.get(field):
                         errors.append(f"{fig_name}: {field} changed ({before.get(field)!r} -> {after.get(field)!r})")
-                if edge_signature(original_root) != edge_signature(actual_root):
+                if not model_call and edge_signature(original_root) != edge_signature(actual_root):
                     errors.append(f"{fig_name}: connector/arrow geometry changed")
                 replacer = build_term_replacer(ctx["terms"])
                 expected_labels = [replacer(label) for label in before.get("labels", [])]
@@ -496,8 +594,8 @@ def audit(ctx, out):
                 if not png_path.is_file():
                     errors.append(f"{fig_name}: missing output raster {png_rel}")
                 else:
-                    original_info = png_info(source)
-                    output_info = png_info(png_path)
+                    original_info = image_info(source)
+                    output_info = image_info(png_path)
                     report["before"] = original_info
                     report["after"] = output_info
                     if output_info.get("blank"):
@@ -513,15 +611,32 @@ def audit(ctx, out):
                             warnings.append(f"{fig_name}: raster output is unchanged; pixel-level style regeneration not performed")
                     elif not call:
                         warnings.append(f"{fig_name}: externally modified raster has no image-generation record; visual verification required")
-                    elif not call.get("visual_review"):
-                        warnings.append(f"{fig_name}: image-generated raster requires visual scientific-content verification")
+                    else:
+                        job = next((item for item in generation.get("jobs", []) if item.get("job_id") == call.get("job_id")), {})
+                        for error in validate_visual_review(call.get("visual_review"), job):
+                            errors.append(f"{fig_name}: {error}")
+                        reviews = call.get("visual_review", {}).get("asset_reviews", [])
+                        observed_assets = []
+                        for review in reviews if isinstance(reviews, list) else []:
+                            if isinstance(review, dict) and review.get("confirmed") is True:
+                                observed_assets.extend([review.get("asset_id")] * int(review.get("observed_count", 0)))
+                        report["assets"] = observed_assets
+                        used_assets.update(observed_assets)
                 if entry.get("svg"):
                     svg_path = inside(out, entry["svg"])
                     if not svg_path.is_file():
                         errors.append(f"{fig_name}: missing raster wrapper SVG {entry['svg']}")
                     else:
                         try:
-                            check_links(parse_svg(svg_path.read_bytes()))
+                            wrapper_root = parse_svg(svg_path.read_bytes())
+                            check_links(wrapper_root)
+                            expected_root = raster_wrapper_svg(png_path)
+                            actual_hrefs = sorted(element.get("href", "") for element in wrapper_root.iter() if local(element.tag) == "image")
+                            expected_hrefs = sorted(element.get("href", "") for element in expected_root.iter() if local(element.tag) == "image")
+                            if actual_hrefs != expected_hrefs:
+                                errors.append(f"{fig_name}: raster wrapper does not embed current PNG bytes")
+                            if editable_svg_required(ctx, fig) and wrapper_root.get("data-series-raster-wrapper"):
+                                errors.append(f"{fig_name}: editable SVG required; raster wrapper is not acceptable")
                         except Exception as exc:
                             errors.append(f"{fig_name}: invalid wrapper SVG: {exc}")
                 before_infos.append(None)
@@ -550,9 +665,10 @@ def audit(ctx, out):
         count = asset.get("count")
         if count is None:
             continue
-        for fig_name in asset.get("series_scope") or [fig["source_name"] for fig in ctx["figures"]]:
-            if fig_name in {"*", "all", "all_figures"}:
-                continue
+        scope = asset.get("series_scope") or [fig["source_name"] for fig in ctx["figures"]]
+        if any(str(token) in {"*", "all", "all_figures"} for token in scope):
+            scope = [fig["source_name"] for fig in ctx["figures"]]
+        for fig_name in scope:
             actual = figures_report.get(fig_name, {}).get("assets", []).count(asset["id"])
             if actual != int(count):
                 errors.append(f"Asset {asset['id']} used {actual} time(s) in {fig_name}; required exactly {count}")
@@ -568,16 +684,27 @@ def audit(ctx, out):
                     rel = entry.get(field)
                     if isinstance(rel, str) and rel and not inside(out, rel).is_file():
                         errors.append(f"result.figures references missing file: {rel}")
+    manifest = result.get("file_manifest", {}) if isinstance(result, dict) else {}
+    if isinstance(manifest, dict):
+        for rel, recorded in manifest.items():
+            if rel == "result.json" or not isinstance(recorded, dict):
+                errors.append("file_manifest must not contain a self-referential result.json hash")
+                continue
+            path = inside(out, rel)
+            if not path.is_file():
+                errors.append("file_manifest references missing file: " + rel)
+            elif recorded.get("bytes") != path.stat().st_size or recorded.get("sha256") != sha256_file(path):
+                errors.append("file_manifest bytes/digest mismatch: " + rel)
     recomputed = compute_metrics(before_infos, after_infos, ctx["terms"])
     if isinstance(result.get("metrics"), dict):
         for k, v in recomputed.items():
             if k in result["metrics"] and isinstance(v, (int, float)):
                 old = result["metrics"].get(k)
                 if not isinstance(old, (int, float)) or abs(float(old) - float(v)) > 1e-6:
-                    warnings.append(f"result.metrics[{k}] differs from fresh audit ({old!r} vs {v!r})")
+                    errors.append(f"result.metrics[{k}] differs from fresh audit ({old!r} vs {v!r})")
     schema_notes = validate_result_schema(result, ctx.get("result_schemas", []))
     for note in schema_notes:
-        if note.startswith("Schema:"):
+        if note.startswith("Schema:") or note.startswith("Schema validation error:"):
             errors.append(note)
         else:
             warnings.append(note)
@@ -604,6 +731,38 @@ def audit(ctx, out):
         "contract_placeholder_fields": result.get("contract_placeholder_fields", []),
         "contract_files_present": {rel: inside(out, rel).is_file() for rel in ctx.get("required_files", [])},
     }
+
+
+def update_final_stage(ctx, out, stage):
+    out = Path(out)
+    result = read_json(out / "result.json")
+    if not isinstance(result, dict):
+        return
+    result["stage"] = stage
+    result["next_action"] = "complete" if stage == "AUDITED" else "resolve_audit_errors"
+    generation = result.get("image_generation", {})
+    if isinstance(generation, dict):
+        generation["stage"] = stage
+        for job in generation.get("jobs", []):
+            job["state"] = stage
+            job["status"] = stage
+            job["next_action"] = result["next_action"]
+    jobs_path = out / "image_generation_jobs.json"
+    manifest = read_json(jobs_path, {}) if jobs_path.is_file() else {}
+    if isinstance(manifest.get("jobs"), list):
+        manifest["stage"] = stage
+        for job in manifest["jobs"]:
+            job["state"] = stage
+            job["status"] = stage
+            job["next_action"] = result["next_action"]
+        write_json(jobs_path, manifest)
+        result.setdefault("file_manifest", {})["image_generation_jobs.json"] = {
+            "bytes": jobs_path.stat().st_size, "sha256": sha256_file(jobs_path)}
+    result["evidence"]["final_audit"] = "audit_report.json"
+    write_json(out / "result.json", result)
+    for rel in ctx.get("required_files", []):
+        if rel.lower().endswith(".json") and Path(rel).name.casefold() != "result.json" and "result" in rel.lower():
+            shutil.copyfile(out / "result.json", inside(out, rel))
 
 
 def main(argv=None):
@@ -647,9 +806,15 @@ def main(argv=None):
                 sheet_path = Path(output) / sheet_path
             extra_warnings.extend(comparison_sheet(ctx, output, sheet_path, args.preview_pngs))
         report = audit(ctx, output)
+        if mode == "build-result":
+            update_final_stage(ctx, output, "AUDITED" if not report["errors"] else "FINAL_EXPORTED")
+            # Re-audit the actual final serialization and job states.
+            report = audit(ctx, output)
         report["warnings"] = list(dict.fromkeys(report["warnings"] + extra_warnings))
         if sheet_path:
             report["comparison_sheet"] = str(sheet_path)
+        report["final_stage"] = "AUDITED" if mode == "build-result" and not report["errors"] else "FINAL_EXPORTED"
+        write_json(Path(output) / "audit_report.json", report)
         print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
         return 0 if not report["errors"] else 1
     except Exception as exc:
