@@ -6,10 +6,10 @@
 
 - `/input/task.md`：任务说明、案例特殊要求、可能写明的输出文件名或字段；
 - `/input/case.json`：结构化案例输入，通常包含 `case_id`、图稿清单、样式规则、素材映射、术语表与 `output_contract`；
-- 图稿文件（`.svg` / `.png` / `.jpg`）；
+- 图稿文件（`.svg` / `.png` / `.jpg` / `.jpeg` / `.webp` / `.gif`）；非 PNG 位图会真实解码并转码为 PNG，不只改扩展名；
 - 样式/主题文件（`style.json`、`theme.yaml`、`style_config.json` 等）；
 - 素材映射与素材文件（`assets_map.json`、`assets/*.svg` 等）；
-- 术语表（`terms.csv`、`terms.json` 等）；
+- 术语表（`terms.csv`、`terms.json`、`terms.yaml` / `.yml` 等）；
 - 参考图（`reference.svg` 或案例显式指定的参考文件）；
 - 可选 `environment/resources.yaml`：运行环境提供的工具/模型线索。
 
@@ -30,7 +30,7 @@
 2. 输出契约为每个图稿列出了同数量的文件时，按图稿顺序对应；
 3. 默认使用输入图稿的词干作为输出名（如 `series_1.svg` → `series_1.svg` + `series_1.png`）。
 
-输出路径保留契约中的子目录（如 `figures/unified_A.svg`）。输入和输出目录不得相同。
+输出路径保留契约中的子目录（如 `figures/unified_A.svg`）。输入和输出目录不得相同。混合位图/SVG 系列分别按类型匹配输出索引；所有 SVG/PNG 路径做规范化唯一性检查，重复、大小写冲突、父目录逃逸和未授权绝对路径均失败关闭。不同目录的同 basename 图稿使用相对 POSIX 源身份，避免范围、证据和生图记录串图。
 
 ## 3. 样式配置
 
@@ -80,7 +80,7 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 
 PNG 默认从矢量源按 2× 渲染。案例或样式可设置 `png_scale` / `render_scale`，或设置 `png_width` / `target_width`、`png_height` / `target_height`；目标宽度优先，按比例计算另一维。每张图记录源尺寸、请求缩放和实际缩放，审计检查显式目标尺寸。
 
-字体会通过 `fc-match`、Matplotlib 字体管理器或 Windows 字体目录解析。请求字体不可用时，统一采用可解析的回退字体并记录 `font.requested/resolved/substituted`；不会在结果中伪称请求字体已安装。文字越界、可能超出节点、矩形 clip-path 裁剪、文字—图标与文字—文字重叠作为保守警告报告，需人工目视确认；带 transform 的文字不参与成对重叠推断。
+字体会通过 `fc-match`、Matplotlib 字体管理器或 Windows 字体目录解析。请求字体不可用时，统一采用可解析的回退字体并记录 `font.requested/resolved/substituted`；无可用后端时明确写 `verification=unavailable`。文字越界、可能超出节点、矩形 clip-path 裁剪、文字—图标与文字—文字重叠作为保守警告报告；文本与素材检查使用仿射后的包围盒，复杂 mask/裁切仍需全分辨率视觉复核。上下标和原始相对字号保留比例，不要求所有 tspan 与正文同字号。
 
 ## 4. 素材映射
 
@@ -96,7 +96,7 @@ PNG 默认从矢量源按 2× 渲染。案例或样式可设置 `png_scale` / `r
 
 嵌入保留占位元素的 transform、透明度、clip-path、mask 和 id。`preserveAspectRatio="none"` 使用非均匀缩放，`meet` 按原比例完整放入，`slice` 按原比例铺满并由嵌套视口裁切；`xMin/xMid/xMax` 与 `YMin/YMid/YMax` 对齐均参与定位。
 
-`series_scope` 可写图稿文件名、词干、图稿 `id` 或 1 起始序号。`count` 表示每张适用图稿中的精确出现次数，少于或多于该值均会失败；范围外或素材表未声明的内嵌图标也会被审计拒绝。只有通过 `--assets-map` 显式导入带 `reusable: true` 的已导出映射、且新案例没有自己的显式素材表时，只指向旧图稿的范围才可泛化到当前系列；普通案例中的失配范围保持失配并报告缺少素材。
+`series_scope` 可写图稿文件名、词干、图稿 `id`、1 起始序号或 `*` / `all` / `all_figures`；通配范围会展开为全部实际图稿。`count` 表示每张适用图稿中的精确出现次数，少于或多于该值均会失败；范围外或素材表未声明的内嵌图标也会被审计拒绝。嵌入素材同时核对源 SHA-256 和规范化矢量/位图载荷，保留同名 ID 但篡改 path 或 data URI 不能通过。只有通过 `--assets-map` 显式导入带 `reusable: true` 的已导出映射、且新案例没有自己的显式素材表时，只指向旧图稿的范围才可泛化到当前系列；普通案例中的失配范围保持失配并报告缺少素材。
 
 需要调整素材映射时，写 `/app/work/assets_map_adjusted.json` 并重跑：
 
@@ -110,7 +110,7 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 支持：
 
 - CSV/TSV：列名兼容 `old/new`、`source/target`、`term/canonical`、`原词/规范术语` 等；无表头时第一列原词、第二列新词；
-- JSON：`{"旧词": "规范词"}` 或 `[{"old": "...", "new": "..."}]`；
+- JSON/YAML：`{"旧词": "规范词"}` 或 `[{"old": "...", "new": "..."}]`；无 PyYAML 时仅接受平坦 YAML 映射，复杂结构明确报错；
 - `case.json` 中的 `terms`、`terminology`、`replacements` 等字段。
 
 仅替换整词（ASCII 词按词边界）且仅在明确给出的术语映射内替换；不会自动改写其他科学标签。需要额外术语表时：
@@ -125,24 +125,24 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 脚本从 `case.json.output_contract`、独立的 `output_contract.json` 或 `task.md` 中收集：
 
 - 必需文件：`required_files`、`files`、`outputs`、`deliverables`、`artifacts`、`expected_outputs` 等字段中的 `.svg` / `.png` / `.json` / `.csv` / `.yaml` 路径；
-- 必需字段：`required_fields`、`required_keys`、`required_result_keys`、`result_required_fields`、JSON Schema 的 `required` / `properties` 等；
+- 必需字段：`required_fields`、`required_keys`、`required_result_keys`、`result_required_fields`，以及根结果 JSON Schema 的根级 `required` / `allOf`；`properties` 本身不表示必填，嵌套 `required` 不会被错误提升到根级；
 - 结果 Schema：`result_schema`、`result_json_schema`、`schema` 等。
 
 `result.json` 默认包含：
 
 - `case_id`（原样保留输入类型与值）；
-- `status`（`success` 或 `partial`）；
+- `status`（`success` 或 `partial`）、`stage`（`PREPARED/AUTO_CHECKED/VISUALLY_ACCEPTED/FINAL_EXPORTED/AUDITED` 等）、`next_action` 与派生 `ok`；
 - `figures`：每张源图与输出 SVG/PNG、渲染器、预览摘要、已用素材、标签、结构摘要、raw-XML 完整性、布局警告、PNG 缩放与 SHA-256；
 - `files` / `outputs`：实际交付文件列表；
 - `unified_style`、`style_config`、`style_config_path`、`reusable_assets_map`、`asset_mapping`、`asset_map`；
-- `metrics`：色板重合度、字号/线宽方差、节点守恒率、标签守恒率、术语命中率；`metric_scope` 限定这些启发式指标的适用范围；
-- `evidence`：逐图 raw-XML 几何/文本签名、实际渲染器、字体可用性、PNG 缩放、布局警告与视觉复核状态；
+- `metrics`：色板重合度、逐角色风格一致性、字号/线宽方差、节点守恒率、标签守恒率、术语命中率；`metric_scope` 限定这些启发式指标的适用范围，数据/图例色不参与统一性评分；
+- `evidence`：逐图计算后 XML 几何/文本/引用/数据编码签名、素材载荷、实际渲染器、字体可用性、PNG 缩放、布局警告与视觉复核状态；模型候选另记录语义/拓扑审计；
 - `limitations` 与 `warnings`；
 - `image_generation`：是否必须生图、执行状态、逐图任务、真实工具/模型、视觉复核与文件哈希绑定的调用记录；需要时另写 `image_generation_jobs.json`；
 - `output_contract`、`style_lock_prompt`、`resources`、`raster_inputs`、`file_manifest`；
 - `contract_fields_present`、`contract_fields_valid`、`contract_placeholder_fields` 与 `contract_files_present`。
 
-若契约字段名不在默认别名表中，脚本会按 JSON Schema 类型放入空占位，把字段列入 `contract_placeholder_fields`，将对应 `contract_fields_valid` 设为 `false` 并将状态设为 `partial`；审计会把它作为硬错误。此时应读取 `case.json`/`task.md` 的具体说明，把该字段补成真实内容后运行。没有 `jsonschema` 时，内置校验器仍检查 `required`、常见类型、嵌套 `properties`/`items`、`minItems`、`minLength`、数值范围和 `enum` 等常见规则。
+若契约字段名不在默认别名表中，脚本会按 JSON Schema 类型放入空占位，把字段列入 `contract_placeholder_fields`，将对应 `contract_fields_valid` 设为 `false` 并将状态设为 `partial`；审计会把它作为硬错误。`result_json`、`ok` 等可派生字段在占位判断前生成。此时应读取 `case.json`/`task.md` 的具体说明，把字段补成真实内容后运行。没有 `jsonschema` 时，内置校验器检查本地 `$ref/$defs`、常见组合器、类型、嵌套属性、数值/长度/数量约束、`contains` 和 `dependentRequired`；无法验证的 `format` 或外部引用失败关闭，不静默忽略。
 
 ```bash
 python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
@@ -157,7 +157,7 @@ python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /in
   --image-generation-record /app/work/image_generation_record.json
 ```
 
-记录格式及视觉复核要求见 `style-lock-and-imagegen-protocol.md`。`image_generation.status` 可能为 `not_required`、`ready_for_model`、`required_unavailable`、`partially_completed` 或 `completed`；必需图稿未全部完成时，审计失败。
+记录格式及视觉复核要求见 `style-lock-and-imagegen-protocol.md`。本题所有图稿均要求模型调用；`image_generation.status` 可能为 `ready_for_model`、`required_unavailable`、`awaiting_visual_review`、`partially_completed` 或 `completed`。只有逐 job 的调用 ID、候选、最终输出、哈希和严格视觉复核全部匹配时才为 `completed`；其他状态审计失败。
 
 再执行审计，直到 `errors: []`。
 
@@ -183,9 +183,10 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output 
 
 ## 8. 限制
 
-- 确定性 SVG 路径只改变视觉属性与素材嵌入，不重绘科学对象；对位图只能保真复制/包装并记录限制，像素级风格统一需生图/图编模型。
-- 复杂 SVG 特性（滤镜、渐变网格、外部字体、脚本动画）可能被拒绝或不支持；脚本会报告限制，不伪造成功。
-- 本地缺少 `jsonschema` 时使用内置常见规则校验，不声称完成完整 JSON Schema 规范验证。
-- PNG 渲染优先调用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、svglib 或 Chromium；都不可用时才使用近似几何回退，并保留相应警告/限制。
-- raw-XML 完整性签名排除声明的素材占位符、嵌入素材负载和背景矩形，比较其余科学元素的几何、祖先变换、marker 与文本；它不判断科学结论本身是否正确。
-- 节点/连线数量、色板重合度和文字布局检查仍含启发式成分；位图内部科学内容不能由这些 SVG 指标证明，必须视觉复核。
+- 确定性 SVG 路径只准备基线和约束，本题不能据此跳过模型调用。模型候选使用语义/拓扑审计并必须视觉复核；不能由 XML 推导的位图科学内容不伪造自动结论。
+- 复杂 SVG 特性（滤镜、渐变网格、外部字体、脚本动画）可能被拒绝或不支持；未支持 CSS 失败关闭，不删除样式后继续成功。
+- 本地缺少 `jsonschema` 时使用内置常见规则校验，不声称完成完整 JSON Schema 规范验证；关键未知约束失败关闭。
+- PNG 渲染优先调用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、svglib 或 Chromium；都不可用时才使用近似几何回退，近似结果不能作为最终成功渲染。
+- 严格签名比较计算后 XML 的几何、祖先变换、marker/use 引用、类别/数据编码、渐变/pattern/clip 参数和文本子元素；只有确认已替换的占位符与背景被排除，素材载荷另行验证。模型模式允许普通形状重绘，但不放宽文本、类别、拓扑、方向或素材要求。
+- 节点/连线数量、逐角色风格指标和文字布局检查仍含启发式成分；位图内部科学内容必须全分辨率视觉复核。
+- 位图包装 SVG 标为 `raster-only`，只保证自包含和当前 PNG 字节一致，不具备真正矢量可编辑性；案例明确要求可编辑 SVG 时会拒绝仅包装的交付。
