@@ -22,11 +22,12 @@ sys.dont_write_bytecode = True
 
 from series_case import collect_required_fields, collect_required_files, load_context, read_yaml_like
 from series_core import (
-    build_term_replacer, check_links, flatten_fields, inside, normalize_style, number, parse_svg, png_info,
+    build_term_replacer, check_links, convert_to_png, flatten_fields, image_info, inside, normalize_style, number, parse_svg,
     raster_wrapper_svg, read_json, render_png, sha256_file, style_lock_prompt, svg_box, svg_info,
     svg_tag, transform_svg, write_json, text_layout_warnings,
 )
 from science_integrity import integrity_report
+from model_workflow import accepted_call_for_job, build_model_prompt, validate_visual_review
 
 
 def jsonable_assets(assets, base=None):
@@ -100,8 +101,20 @@ def compute_metrics(before_items, after_items, terms):
                 if i < len(after_labels) and normalized == after_labels[i]:
                     term_hits += len(matches)
     overlaps = [len(a & b) / len(a | b) if a | b else 1.0 for a, b in combinations(palettes, 2)]
+    role_maps = []
+    for after in after_items:
+        if not after:
+            continue
+        role_maps.append({row.get("key"): tuple(row.get("values", [])) for row in after.get("role_styles", [])
+                          if isinstance(row, dict) and row.get("key")})
+    role_comparisons = []
+    for left, right in combinations(role_maps, 2):
+        shared = set(left) & set(right)
+        if shared:
+            role_comparisons.append(sum(left[name] == right[name] for name in shared) / len(shared))
     return {
         "palette_overlap_ratio": fmean(overlaps) if overlaps else (1.0 if palettes else None),
+        "role_style_consistency_ratio": fmean(role_comparisons) if role_comparisons else (1.0 if role_maps else None),
         "font_size_variance": pvariance(sizes) if len(sizes) > 1 else (0.0 if sizes else None),
         "stroke_width_variance": pvariance(widths) if len(widths) > 1 else (0.0 if widths else None),
         "node_conservation_ratio": kept / objects if objects else (1.0 if palettes else None),
@@ -135,10 +148,14 @@ def write_configs(ctx, out, style, assets_record, required_files):
     contract_names = contract_config_names(required_files)
     written = {"style": "unified_style.json", "assets": "reusable_assets_map.json"}
     for rel in contract_names["style"]:
+        if "result" in Path(rel).stem.casefold():
+            raise ValueError("One output path cannot be both style config and result manifest: " + rel)
         if Path(rel).name != "unified_style.json":
             write_json(inside(out, rel), style)
             written["style"] = rel
     for rel in contract_names["assets"]:
+        if "result" in Path(rel).stem.casefold():
+            raise ValueError("One output path cannot be both asset map and result manifest: " + rel)
         if Path(rel).name != "reusable_assets_map.json":
             write_json(inside(out, rel), assets_record)
             written["assets"] = rel
@@ -153,6 +170,14 @@ def field_alias_value(field, result, out):
         return result.get("case_id")
     if norm in {"status", "outcome"}:
         return result.get("status")
+    if norm in {"ok", "success", "valid", "passed"}:
+        return result.get("status") == "success"
+    if norm in {"resultjson", "resultpath", "resultfile", "manifest", "manifestpath"}:
+        return "result.json"
+    if norm in {"harderrors", "blockingerrors"}:
+        return result.get("hard_errors", [])
+    if norm in {"imagegeneration", "generation", "generationstatus"}:
+        return result.get("image_generation")
     if norm in {"unifiedstyle", "styleconfig", "styleconfigpath", "stylepath", "stylefile", "style"}:
         return result.get("style_config")
     if norm in {"reusableassetsmap", "assetmapping", "assetmap", "assetsmap", "assetsconfig", "assetsconfigpath"}:
@@ -214,20 +239,41 @@ def _schema_type_matches(value, expected):
     return True
 
 
-def validate_schema_subset(value, schema, path="$"):
-    """Dependency-free validation for common result-contract JSON Schema rules."""
+def validate_schema_subset(value, schema, path="$", _root=None):
+    """Dependency-free validation with local refs and fail-closed unsupported keywords."""
     if not isinstance(schema, dict):
         return []
+    root = schema if _root is None else _root
     errors = []
+    if "$ref" in schema:
+        reference = schema["$ref"]
+        if not isinstance(reference, str) or not reference.startswith("#/"):
+            return [f"{path}: unsupported external $ref {reference!r}"]
+        target = root
+        try:
+            for token in reference[2:].split("/"):
+                token = token.replace("~1", "/").replace("~0", "~")
+                target = target[token] if isinstance(target, dict) else target[int(token)]
+        except (KeyError, IndexError, ValueError, TypeError):
+            return [f"{path}: unresolvable $ref {reference}"]
+        errors.extend(validate_schema_subset(value, target, path, root))
+    if "format" in schema:
+        errors.append(f"{path}: format {schema['format']!r} cannot be verified without a full JSON Schema backend")
     if schema.get("allOf"):
         for part in schema["allOf"]:
-            errors.extend(validate_schema_subset(value, part, path))
+            errors.extend(validate_schema_subset(value, part, path, root))
     for combinator in ("anyOf", "oneOf"):
         branches = schema.get(combinator)
         if isinstance(branches, list) and branches:
-            matches = sum(not validate_schema_subset(value, branch, path) for branch in branches)
+            matches = sum(not validate_schema_subset(value, branch, path, root) for branch in branches)
             if (combinator == "anyOf" and matches == 0) or (combinator == "oneOf" and matches != 1):
                 errors.append(f"{path}: does not satisfy {combinator}")
+    if isinstance(schema.get("not"), dict) and not validate_schema_subset(value, schema["not"], path, root):
+        errors.append(f"{path}: matches prohibited 'not' schema")
+    if isinstance(schema.get("if"), dict):
+        branch = schema.get("then" if not validate_schema_subset(value, schema["if"], path, root) else "else")
+        if isinstance(branch, dict):
+            errors.extend(validate_schema_subset(value, branch, path, root))
     expected = schema.get("type")
     if expected:
         allowed = expected if isinstance(expected, list) else [expected]
@@ -245,7 +291,14 @@ def validate_schema_subset(value, schema, path="$"):
         if isinstance(properties, dict):
             for name, child in properties.items():
                 if name in value:
-                    errors.extend(validate_schema_subset(value[name], child, f"{path}.{name}"))
+                    errors.extend(validate_schema_subset(value[name], child, f"{path}.{name}", root))
+        dependent = schema.get("dependentRequired", {})
+        if isinstance(dependent, dict):
+            for name, requirements in dependent.items():
+                if name in value:
+                    for requirement in requirements if isinstance(requirements, list) else []:
+                        if requirement not in value:
+                            errors.append(f"{path}: {name} requires {requirement}")
         if schema.get("additionalProperties") is False and isinstance(properties, dict):
             extras = sorted(set(value) - set(properties))
             if extras:
@@ -255,9 +308,15 @@ def validate_schema_subset(value, schema, path="$"):
             errors.append(f"{path}: expected at least {schema['minItems']} items")
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             errors.append(f"{path}: expected at most {schema['maxItems']} items")
+        if isinstance(schema.get("contains"), dict):
+            matches = sum(not validate_schema_subset(item, schema["contains"], f"{path}[{index}]", root)
+                          for index, item in enumerate(value))
+            minimum = schema.get("minContains", 1)
+            if matches < minimum:
+                errors.append(f"{path}: contains matched {matches}, expected at least {minimum}")
         if isinstance(schema.get("items"), dict):
             for index, item in enumerate(value):
-                errors.extend(validate_schema_subset(item, schema["items"], f"{path}[{index}]"))
+                errors.extend(validate_schema_subset(item, schema["items"], f"{path}[{index}]", root))
     if isinstance(value, str):
         if "minLength" in schema and len(value) < schema["minLength"]:
             errors.append(f"{path}: shorter than minLength {schema['minLength']}")
@@ -282,7 +341,7 @@ def schema_field_errors(result, schemas, field):
             continue
         properties = schema.get("properties", {})
         if isinstance(properties, dict) and isinstance(properties.get(field), dict) and field in result:
-            errors.extend(validate_schema_subset(result[field], properties[field], "$." + field))
+            errors.extend(validate_schema_subset(result[field], properties[field], "$." + field, schema))
     return errors
 
 
@@ -363,84 +422,110 @@ def image_generation_jobs(ctx, figure_meta, figures_payload):
         source = str(meta.get("source"))
         payload = payload_by_source.get(source, {})
         output = meta.get("svg") if meta.get("kind") == "svg" else meta.get("png")
+        job_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", source)
         relevant_assets = []
         for asset in ctx.get("assets", []):
             scope = asset.get("series_scope", [])
             if not scope or source in scope or any(str(token) in {"*", "all", "all_figures"} for token in scope):
-                relevant_assets.append({"id": asset["id"], "file": asset.get("file"),
-                                        "aliases": asset.get("aliases", []), "sha256": asset.get("sha256")})
+                record = dict(asset)
+                if record.get("source_file"):
+                    try:
+                        record["source_file"] = Path(os.path.relpath(record["source_file"], ctx["base"])).as_posix()
+                    except ValueError:
+                        record["source_file"] = Path(record["source_file"]).name
+                record["target_object"] = asset.get("target_object", asset.get("id"))
+                relevant_assets.append(record)
         summary = payload.get("summary", {})
-        labels = payload.get("labels", [])
-        prompt = style_lock_prompt(ctx["style"], {source: labels}, extra_rules=[
+        labels = payload.get("labels", []) or meta.get("labels", [])
+        base_prompt = style_lock_prompt(ctx["style"], {source: labels}, extra_rules=[
             "Use only the listed assets and preserve their exact count.",
             "Preserve the listed canvas, node count, connector count, direction and every label verbatim.",
             "Return the requested output file; do not return instructions or an unchanged input copy.",
         ])
-        jobs.append({
-            "job_id": re.sub(r"[^A-Za-z0-9_.-]+", "-", source),
-            "source": source,
-            "kind": meta.get("kind"),
-            "input": payload.get("source_path", source),
-            "output": output,
-            "preview": meta.get("png"),
-            "reference": reference,
-            "assets": relevant_assets,
+        job = {
+            "job_id": job_id, "source": source, "kind": meta.get("kind"),
+            "input": payload.get("source_path", source), "output": output,
+            "candidate_output": job_id + Path(output or ".png").suffix,
+            "deterministic_baseline": output, "preview": meta.get("png"), "reference": reference,
+            "assets": relevant_assets, "asset_requirements": relevant_assets,
             "canvas": {name: summary.get(name) for name in ("viewBox", "width", "height")},
+            "width": summary.get("width"), "height": summary.get("height"), "viewBox": summary.get("viewBox"),
+            "labels": labels, "node_count": summary.get("node_count"), "edge_count": summary.get("edge_count"),
+            "direction": summary.get("direction"),
             "scientific_constraints": {"labels": labels, "node_count": summary.get("node_count"),
-                                       "edge_count": summary.get("edge_count"),
-                                       "direction": summary.get("direction")},
-            "style_lock": ctx["style"],
-            "prompt": prompt,
-            "status": "pending",
-        })
+                                       "edge_count": summary.get("edge_count"), "direction": summary.get("direction")},
+            "style_lock": ctx["style"], "terms": ctx.get("terms", {}),
+            "state": "PREPARED", "status": "PREPARED", "model_invocation_required": True,
+            "next_action": "invoke_native_image_tool_or_declared_cli",
+            "call_policy": {"first_pass_before_retries": True, "global_max_requests": 64,
+                            "global_total_seconds": 900, "reserve_export_audit_seconds": 120},
+        }
+        job["prompt"] = build_model_prompt({**job, "prompt": base_prompt})
+        jobs.append(job)
     return jobs
 
 
-def image_generation_summary(ctx, figure_meta, record=None, figures_payload=None):
-    def requested(value):
+def image_generation_summary(ctx, figure_meta, record=None, figures_payload=None, jobs=None, out=None):
+    def explicitly_required(value):
         if isinstance(value, dict):
             for name, child in value.items():
                 normalized = re.sub(r"[\W_]+", "", str(name).casefold())
                 if normalized in {"requireimagegeneration", "imagegenerationrequired", "mustuseimagemodel",
-                                  "requireimageedit", "forceimagemodel"}:
-                    if child is True or str(child).strip().lower() in {"1", "true", "yes", "required"}:
-                        return True
-                if requested(child):
+                                  "requireimageedit", "forceimagemodel"} and (
+                        child is True or str(child).strip().lower() in {"1", "true", "yes", "required"}):
+                    return True
+                if explicitly_required(child):
                     return True
         elif isinstance(value, list):
-            return any(requested(item) for item in value)
+            return any(explicitly_required(item) for item in value)
         return False
-
-    raster_sources = {str(item.get("source")) for item in figure_meta if item.get("kind") == "raster"}
-    explicit = requested(ctx.get("case", {}))
-    required_sources = ({str(item.get("source")) for item in figure_meta} if explicit else raster_sources)
-    required = bool(required_sources)
+    required = bool(figure_meta) and (bool(ctx.get("require_image_generation", True)) or
+                                     explicitly_required(ctx.get("case", {})) or
+                                     any(item.get("kind") == "raster" for item in figure_meta))
     calls = list((record or {}).get("calls", [])) if isinstance(record, dict) else []
-    completed_sources = {str(call.get("source")) for call in calls if call.get("status") == "completed"}
+    jobs = list(jobs if jobs is not None else image_generation_jobs(ctx, figure_meta, figures_payload or [])) if required else []
+    payload_by_source = {str(row.get("source")): row for row in figures_payload or []}
+    accepted = []
+    awaiting_review = []
+    for job in jobs:
+        payload = payload_by_source.get(str(job.get("source")), {})
+        digest = payload.get("sha256", {}).get("svg" if job.get("kind") == "svg" else "png")
+        if digest:
+            job["output_sha256"] = digest
+        final_hashes = {job.get("output"): digest} if digest else None
+        call = accepted_call_for_job(job, calls, final_hashes)
+        if call:
+            accepted.append(job["source"])
+            job.update({"state": "VISUALLY_ACCEPTED", "status": "VISUALLY_ACCEPTED",
+                        "derived_from_call_id": call.get("call_id"), "next_action": "final_export_audit"})
+        elif any(call.get("job_id") == job.get("job_id") and call.get("status") == "completed" for call in calls):
+            awaiting_review.append(job["source"])
+            job["next_action"] = "strict_visual_review"
     if not required:
-        status = "not_required"
-    elif required_sources <= completed_sources:
-        status = "completed"
-    elif completed_sources:
-        status = "partially_completed"
-    elif ctx.get("resources", {}).get("image_generation_hints"):
-        status = "ready_for_model"
+        status, stage = "not_required_test_mode", "DETERMINISTIC_TEST"
+    elif len(accepted) == len(jobs):
+        status, stage = "completed", "VISUALLY_ACCEPTED"
+    elif awaiting_review:
+        status, stage = "awaiting_visual_review", "AUTO_CHECKED"
+    elif accepted:
+        status, stage = "partially_completed", "MODEL_CALL_COMPLETED"
+    elif ctx.get("resources", {}).get("ready_for_model"):
+        status, stage = "ready_for_model", "PREPARED"
     else:
-        status = "required_unavailable"
-    jobs = image_generation_jobs(ctx, figure_meta, figures_payload or []) if required else []
+        status, stage = "required_unavailable", "PREPARED"
     visual_review = {str(call.get("source")): call.get("visual_review") for call in calls
                      if call.get("status") == "completed"}
     return {
-        "required": required,
-        "status": status,
-        "jobs": jobs,
+        "required": required, "status": status, "stage": stage, "jobs": jobs,
         "jobs_file": "image_generation_jobs.json" if required else None,
-        "visual_review": visual_review,
+        "visual_review": visual_review, "accepted_sources": accepted,
         "available_hints": ctx.get("resources", {}).get("image_generation_hints", []),
+        "resource_resolution": ctx.get("resources", {}).get("resolution_state"),
         "tool": (record or {}).get("tool") if isinstance(record, dict) else None,
         "model": (record or {}).get("model") if isinstance(record, dict) else None,
         "calls": calls,
-        "note": "Only file-backed calls supplied through --image-generation-record are counted as completed.",
+        "request_budget": {"max_requests": 64, "total_seconds": 900, "reserve_export_audit_seconds": 120},
+        "note": "Completion requires a job/call/candidate/final/hash match and strict visual acceptance for every figure.",
     }
 
 
@@ -448,7 +533,7 @@ def evidence_report(ctx, figures_payload, generation):
     return {
         "scientific_integrity": {str(row.get("source")): row.get("integrity") for row in figures_payload
                                  if row.get("integrity") is not None},
-        "text_geometry_method": "Independent raw-XML text, geometry, marker and ancestor-transform comparison; asset payloads excluded.",
+        "text_geometry_method": "Independent computed-XML text, geometry, marker/use reference and data-encoding comparison; embedded asset payloads verified separately.",
         "renderers": {str(row.get("source")): row.get("renderer") for row in figures_payload},
         "png_render_policy": {str(row.get("source")): row.get("render_policy") for row in figures_payload
                               if row.get("render_policy") is not None},
@@ -458,28 +543,43 @@ def evidence_report(ctx, figures_payload, generation):
         "heuristic_limitations": [
             "Palette/font/stroke metrics are visible-SVG summary statistics, not scientific correctness scores.",
             "Node and connector counts use semantic roles plus geometry heuristics; raw-XML signatures are the stronger integrity check.",
-            "Text overflow checks are conservative and do not replace visual review of clipping, overlap or generated raster content; pairwise overlap skips transformed text boxes.",
+            "Text overflow and affine-bounds overlap checks are conservative and do not replace visual review of clipping, masks or generated raster content.",
             "Image-generation records prove file-backed execution and digest consistency, not model identity or scientific fidelity.",
         ],
     }
 
 
+def is_hard_issue(message):
+    text = str(message)
+    soft_markers = ("Text overlaps", "Text may be clipped", "font availability unverified",
+                    "Requested font", "jsonschema unavailable", "scope does not match",
+                    "source scope referred", "Output contract inferred", "pairwise overlap")
+    return not any(marker.casefold() in text.casefold() for marker in soft_markers)
+
+
 def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, style, assets_record, config_names, metrics,
                  blocking_issues=None, image_generation_record=None):
     out = Path(out)
-    blocking_issues = list(issues) if blocking_issues is None else list(blocking_issues)
-    generation = image_generation_summary(ctx, figure_meta, image_generation_record, figures_payload)
+    blocking_issues = [issue for issue in issues if is_hard_issue(issue)] if blocking_issues is None else list(blocking_issues)
+    stored_jobs = None
+    if image_generation_record is not None and (out / "image_generation_jobs.json").is_file():
+        stored = read_json(out / "image_generation_jobs.json", {})
+        if isinstance(stored, dict) and isinstance(stored.get("jobs"), list):
+            stored_jobs = stored["jobs"]
+    generation = image_generation_summary(ctx, figure_meta, image_generation_record, figures_payload, stored_jobs, out)
     if generation["required"]:
         for job in generation["jobs"]:
-            call = next((item for item in generation["calls"] if item.get("source") == job["source"] and
-                         item.get("output") == job["output"] and item.get("status") == "completed"), None)
-            if call and not call.get("visual_review"):
-                message = f"{job['source']}: completed image generation requires visual scientific-content review"
-                issues.append(message)
-                blocking_issues.append(message)
+            for call in generation["calls"]:
+                if call.get("job_id") == job.get("job_id") and call.get("status") == "completed":
+                    review_errors = validate_visual_review(call.get("visual_review"), job)
+                    for error in review_errors:
+                        message = f"{job['source']}: {error}"
+                        issues.append(message)
+                        blocking_issues.append(message)
         write_json(out / "image_generation_jobs.json", {
-            "version": 1, "case_id": ctx["case"].get("case_id", ctx["case"].get("caseId", ctx["case"].get("id"))),
-            "jobs": generation["jobs"],
+            "version": 2, "case_id": ctx["case"].get("case_id", ctx["case"].get("caseId", ctx["case"].get("id"))),
+            "stage": generation["stage"], "jobs": generation["jobs"],
+            "request_budget": generation["request_budget"],
         })
     files = []
     if generation["required"]:
@@ -511,13 +611,21 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
     result = {
         "case_id": case_id,
         "status": "success" if not blocking_issues else "partial",
-        "summary": ("Unified {n} figure(s); preserved scientific labels/topology; exported reusable style and asset map."
+        "stage": generation["stage"],
+        "next_action": "complete" if not blocking_issues and generation["status"] == "completed" else generation["jobs"][0].get("next_action") if generation["jobs"] else "resolve_blocking_issues",
+        "ok": not blocking_issues and generation["status"] == "completed",
+        "result_json": "result.json",
+        "hard_errors": list(dict.fromkeys(blocking_issues)),
+        "summary": ("Deterministic baselines and model jobs prepared; image generation/acceptance remains incomplete."
+                    if generation["required"] and generation["status"] != "completed" else
+                    "Unified {n} figure(s); preserved scientific labels/topology; exported reusable style and asset map."
                     .format(n=len(figures_payload)) if not blocking_issues else
                     "Partial outputs generated; scientific or contract issues require resolution."),
         "image_generation": generation,
         "evidence": evidence_report(ctx, figures_payload, generation),
         "metric_scope": {
             "palette_overlap_ratio": "Visible SVG summary colors only; semantic data/legend colors are preserved separately.",
+            "role_style_consistency_ratio": "Shared ordinary node/connector/background/category and text-role style records; not a scientific correctness score.",
             "font_size_variance": "Normalized visible SVG font sizes; not a raster OCR measurement.",
             "stroke_width_variance": "Normalized visible SVG strokes; data-series strokes may intentionally differ.",
             "node_conservation_ratio": "Semantic/heuristic counts; see per-figure raw-XML integrity signatures for exact comparison.",
@@ -551,10 +659,11 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
     }
     generation = result["image_generation"]
     if generation["required"] and generation["status"] != "completed":
-        note = "Image generation/edit required but not completed for every required figure; recorded status: " + generation["status"]
+        note = "Image generation/edit required but not accepted for every figure; recorded status: " + generation["status"]
         result["limitations"] = list(dict.fromkeys(result["limitations"] + [note]))
         result["warnings"] = result["limitations"]
         result["status"] = "partial"
+        result["stage"] = generation["stage"]
     notes, placeholders = apply_contract_fields(result, ctx, out)
     if notes:
         result["limitations"] = list(dict.fromkeys(result["limitations"] + notes))
@@ -564,8 +673,10 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
     if schema_notes:
         result["limitations"] = list(dict.fromkeys(result["limitations"] + schema_notes))
         result["warnings"] = result["limitations"]
-    if placeholders or any(note.startswith("Schema:") for note in schema_notes):
+    schema_failures = [note for note in schema_notes if note.startswith("Schema:") or note.startswith("Schema validation error:")]
+    if placeholders or schema_failures:
         result["status"] = "partial"
+        result["stage"] = "CONTRACT_INVALID"
     result["contract_fields_present"] = {field: field in result for field in ctx.get("required_fields", [])}
     result["contract_fields_valid"] = {
         field: (field in result and field not in placeholders and
@@ -576,7 +687,19 @@ def build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs, 
         rel: (rel.replace("\\", "/").casefold() == "result.json" or inside(out, rel).is_file())
         for rel in ctx.get("required_files", [])
     }
+    result["ok"] = result["status"] == "success" and all(result["contract_files_present"].values())
+    result["hard_errors"] = list(dict.fromkeys(blocking_issues + notes + schema_failures))
+    result["file_manifest"] = output_file_manifest(out, files)
     return result
+
+
+def editable_svg_required(ctx, fig):
+    fields = flatten_fields({"figure": fig.get("spec", {}), "case": ctx.get("case", {}),
+                             "contract": ctx.get("contract", {})})
+    for name in ("editablesvg", "requireeditablesvg", "vectoreditable", "editablevector"):
+        if str(fields.get(name, "")).strip().lower() in {"1", "true", "yes", "required"}:
+            return True
+    return bool(re.search(r"editable\s+(?:scientific\s+)?svg|可编辑\s*(?:科学\s*)?svg", ctx.get("task_text", ""), re.I))
 
 
 def figure_png_scale(ctx, source):
@@ -617,7 +740,7 @@ def unify(ctx, out):
         entry = ctx["plan"].get(fig["source"], {})
         fig_name = fig["source_name"]
         meta = {"source": fig_name, "kind": fig["kind"], "output_svg": entry.get("svg"),
-                "output_png": entry.get("png")}
+                "output_png": entry.get("png"), "labels": fig.get("spec", {}).get("labels", [])}
         if fig["kind"] == "svg":
             try:
                 original_root = parse_svg(source.read_bytes())
@@ -649,8 +772,9 @@ def unify(ctx, out):
                     issues.append(message)
                     blocking_issues.append(message)
                 elif engine == "geometry-fallback":
-                    message = f"{fig_name}: approximate geometry fallback used for PNG preview"
+                    message = f"{fig_name}: approximate geometry fallback used; final rendering remains unverified"
                     issues.append(message)
+                    blocking_issues.append(message)
                 after = svg_info(root)
                 if preview and render_policy.get("source_width"):
                     render_policy["actual_scale"] = preview["width"] / render_policy["source_width"]
@@ -694,10 +818,9 @@ def unify(ctx, out):
             png_rel = entry.get("png") or (source.stem + ".png")
             png_path = inside(out, png_rel)
             png_path.parent.mkdir(parents=True, exist_ok=True)
-            if source.resolve() != png_path.resolve():
-                shutil.copyfile(source, png_path)
+            convert_to_png(source, png_path)
             try:
-                info = png_info(png_path)
+                info = image_info(png_path)
             except Exception as exc:
                 info = {"error": str(exc)}
                 issues.append(f"{fig_name}: raster copy unreadable: {exc}")
@@ -723,7 +846,12 @@ def unify(ctx, out):
                 ET.ElementTree(root).write(svg_path, encoding="utf-8", xml_declaration=True)
                 payload["svg"] = svg_rel
                 payload["output_svg"] = svg_rel
+                payload["svg_editability"] = "raster_wrapper_not_editable"
                 payload["sha256"]["svg"] = sha256_file(svg_path)
+                if editable_svg_required(ctx, fig):
+                    message = f"{fig_name}: editable SVG required; a raster wrapper is not an acceptable vector deliverable"
+                    issues.append(message)
+                    blocking_issues.append(message)
             message = f"{fig_name}: raster input preserved without pixel-level style regeneration; " \
                       "use the image-generation/edit protocol and visual review for full unification"
             issues.append(message)
@@ -752,9 +880,9 @@ def unify(ctx, out):
         if count is None:
             continue
         scope = asset.get("series_scope") or [fig["source_name"] for fig in ctx["figures"]]
+        if any(str(token) in {"*", "all", "all_figures"} for token in scope):
+            scope = [fig["source_name"] for fig in ctx["figures"]]
         for fig_name in scope:
-            if fig_name in {"*", "all", "all_figures"}:
-                continue
             actual = used_counts.get((asset["id"], fig_name), 0)
             if actual != int(count):
                 count_notes.append(f"Asset {asset['id']} used {actual} time(s) in {fig_name}; required exactly {count}")
@@ -766,18 +894,13 @@ def unify(ctx, out):
     result = build_result(ctx, out, figures_payload, figure_meta, issues, raster_inputs,
                           style, assets_record, config_names, metrics, blocking_issues)
     write_json(out / "result.json", result)
-    # If the contract names an additional result-like JSON, write the same manifest there too.
+    # Result aliases are exact copies of the final serialization, never separate manifests.
     for rel in ctx.get("required_files", []):
         low = rel.lower()
         if low.endswith(".json") and Path(rel).name.casefold() != "result.json" and "result" in low:
-            write_json(inside(out, rel), result)
-    # Refresh file manifest to include result.json hash without altering required lists.
-    result["result_json"] = "result.json"
-    result["file_manifest"]["result.json"] = {
-        "bytes": (out / "result.json").stat().st_size,
-        "sha256": sha256_file(out / "result.json"),
-    }
-    write_json(out / "result.json", result)
+            destination = inside(out, rel)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(out / "result.json", destination)
     return result
 
 
