@@ -10,7 +10,7 @@
 - 样式/主题文件（`style.json`、`theme.yaml`、`style_config.json` 等）；
 - 素材映射与素材文件（`assets_map.json`、`assets/*.svg` 等）；
 - 术语表（`terms.csv`、`terms.json`、`terms.yaml` / `.yml` 等）；
-- 参考图（`reference.svg` 或案例显式指定的参考文件）；
+- 参考图（`reference.svg`、PNG/JPG/WebP 静态参考，或案例显式指定的参考文件）；可用 `reference_images` / `style_references` 提供附加参考；
 - 可选 `environment/resources.yaml`：运行环境提供的工具/模型线索。
 
 脚本会递归扫描输入目录并兼容常见字段别名；若 `case.json` 显式列出图稿、素材、样式或契约，显式信息优先。
@@ -47,9 +47,9 @@
 - 线宽：`stroke_width` / `strokeWidth` / `line_width` / `lineWidth` / `node_width`，`edge_width` / `edgeWidth`；
 - 背景：`background` / `background_color` / `canvas_background`。
 
-若没有结构化样式文件，脚本会从参考图提取主要文字色、节点填充/描边、连线色、字体与线宽，并从 `task.md` 中的十六进制色值与字体描述补充。
+若没有结构化样式文件，脚本会从矢量参考图提取主要文字色、节点填充/描边、连线色、字体与线宽，并从 `task.md` 中的十六进制色值与字体描述补充。位图参考只记录尺寸、哈希和观察到的主色，作为模型风格证据，不把颜色频率直接猜成科学角色。多参考图分别物化为附件。
 
-普通节点使用统一填充/描边；`data-role` / 语义角色标记为数据系列、图例、色阶或坐标轴的元素保留数据驱动颜色。显式 `data-category`、`data-series`、`data-group`、`data-type` 等类别键在整个系列中按排序映射到稳定的 `category_colors`，同一类别键不会因各图旧填色不同而改变映射。复杂开放路径只有在角色或简单连线几何支持时才归为 connector；图标、数据曲线和科学符号不按开放路径一律归类。
+普通节点使用统一填充/描边；`data-role` / 语义角色标记为数据系列、图例、色阶或坐标轴的元素保留数据驱动颜色。显式 `data-category`、`data-series`、`data-group`、`data-type` 等类别键在整个系列中映射到稳定的 `category_colors`；复用时旧映射优先保留，新增类别只分配未使用颜色。复杂开放路径只有在角色或简单连线几何支持时才归为 connector；图标、数据曲线和科学符号不按开放路径一律归类。
 
 需要覆盖样式时，在 `/app/work/style_override.json` 写一个合法 JSON，例如：
 
@@ -96,7 +96,7 @@ PNG 默认从矢量源按 2× 渲染。案例或样式可设置 `png_scale` / `r
 
 嵌入保留占位元素的 transform、透明度、clip-path、mask 和 id。`preserveAspectRatio="none"` 使用非均匀缩放，`meet` 按原比例完整放入，`slice` 按原比例铺满并由嵌套视口裁切；`xMin/xMid/xMax` 与 `YMin/YMid/YMax` 对齐均参与定位。
 
-`series_scope` 可写图稿文件名、词干、图稿 `id`、1 起始序号或 `*` / `all` / `all_figures`；通配范围会展开为全部实际图稿。`count` 表示每张适用图稿中的精确出现次数，少于或多于该值均会失败；范围外或素材表未声明的内嵌图标也会被审计拒绝。嵌入素材同时核对源 SHA-256 和规范化矢量/位图载荷，保留同名 ID 但篡改 path 或 data URI 不能通过。只有通过 `--assets-map` 显式导入带 `reusable: true` 的已导出映射、且新案例没有自己的显式素材表时，只指向旧图稿的范围才可泛化到当前系列；普通案例中的失配范围保持失配并报告缺少素材。
+`series_scope` 可写图稿文件名、词干、图稿 `id`、1 起始序号或 `*` / `all` / `all_figures`；通配范围会展开为全部实际图稿。`count` 必须是非负整数，表示每张适用图稿中的精确出现次数，少于或多于该值均会失败；匹配位置超过数量时不截断，同一元素匹配多个资产时按歧义失败。范围外或素材表未声明的内嵌图标也会被审计拒绝。嵌入素材同时核对源 SHA-256 和规范化矢量/位图载荷，保留同名 ID 但篡改 path 或 data URI 不能通过。只有通过 `--assets-map` 显式导入带 `reusable: true` 的已导出映射、且新案例没有自己的显式素材表时，只指向旧图稿的范围才可泛化到当前系列；普通案例中的失配范围保持失配并报告缺少素材。
 
 需要调整素材映射时，写 `/app/work/assets_map_adjusted.json` 并重跑：
 
@@ -110,7 +110,7 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 支持：
 
 - CSV/TSV：列名兼容 `old/new`、`source/target`、`term/canonical`、`原词/规范术语` 等；无表头时第一列原词、第二列新词；
-- JSON/YAML：`{"旧词": "规范词"}` 或 `[{"old": "...", "new": "..."}]`；无 PyYAML 时仅接受平坦 YAML 映射，复杂结构明确报错；
+- JSON/YAML：`{"旧词": "规范词"}` 或 `[{"old": "...", "new": "..."}]`；无 PyYAML 时支持嵌套映射、列表对象、flow mapping/list 和块字符串，未支持锚点/标签等结构明确报错；
 - `case.json` 中的 `terms`、`terminology`、`replacements` 等字段。
 
 仅替换整词（ASCII 词按词边界）且仅在明确给出的术语映射内替换；不会自动改写其他科学标签。需要额外术语表时：
@@ -137,12 +137,12 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input /app/output \
 - `unified_style`、`style_config`、`style_config_path`、`reusable_assets_map`、`asset_mapping`、`asset_map`；
 - `metrics`：色板重合度、逐角色风格一致性、字号/线宽方差、节点守恒率、标签守恒率、术语命中率；`metric_scope` 限定这些启发式指标的适用范围，数据/图例色不参与统一性评分；
 - `evidence`：逐图计算后 XML 几何/文本/引用/数据编码签名、素材载荷、实际渲染器、字体可用性、PNG 缩放、布局警告与视觉复核状态；模型候选另记录语义/拓扑审计；
-- `limitations` 与 `warnings`；
+- `limitations` 与 `warnings`：前者记录能力限制、契约问题和阻断原因，后者保留非致命排版/复用提示，不再复制同一列表；
 - `image_generation`：是否必须生图、执行状态、逐图任务、真实工具/模型、视觉复核与文件哈希绑定的调用记录；需要时另写 `image_generation_jobs.json`；
 - `output_contract`、`style_lock_prompt`、`resources`、`raster_inputs`、`file_manifest`；
 - `contract_fields_present`、`contract_fields_valid`、`contract_placeholder_fields` 与 `contract_files_present`。
 
-若契约字段名不在默认别名表中，脚本会按 JSON Schema 类型放入空占位，把字段列入 `contract_placeholder_fields`，将对应 `contract_fields_valid` 设为 `false` 并将状态设为 `partial`；审计会把它作为硬错误。`result_json`、`ok` 等可派生字段在占位判断前生成。此时应读取 `case.json`/`task.md` 的具体说明，把字段补成真实内容后运行。没有 `jsonschema` 时，内置校验器检查本地 `$ref/$defs`、常见组合器、类型、嵌套属性、数值/长度/数量约束、`contains` 和 `dependentRequired`；无法验证的 `format` 或外部引用失败关闭，不静默忽略。
+若契约字段名不在默认别名表中，脚本会按 JSON Schema 类型放入空占位，把字段列入 `contract_placeholder_fields`，将对应 `contract_fields_valid` 设为 `false` 并将状态设为 `partial`；审计会把它作为硬错误。`result_json`、`ok` 等可派生字段在占位判断前生成。此时应读取 `case.json`/`task.md` 的具体说明，把字段补成真实内容后运行。没有 `jsonschema` 时，内置校验器检查本地 `$ref/$defs`、组合器、布尔 Schema、类型、对象/数组/字符串/数值约束、`prefixItems/items`、`contains`、`uniqueItems`、`patternProperties`、`dependentSchemas` 和常见 `format`；真正未支持的校验关键字或外部引用失败关闭，不静默忽略。
 
 ```bash
 python3 /skills/weekly-skill/scripts/render_and_audit_series.py build-result /input /app/output \
@@ -187,6 +187,6 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output 
 - 复杂 SVG 特性（滤镜、渐变网格、外部字体、脚本动画）可能被拒绝或不支持；未支持 CSS 失败关闭，不删除样式后继续成功。
 - 本地缺少 `jsonschema` 时使用内置常见规则校验，不声称完成完整 JSON Schema 规范验证；关键未知约束失败关闭。
 - PNG 渲染优先调用 CairoSVG、resvg、rsvg-convert、Inkscape、QtSvg、svglib 或 Chromium；都不可用时才使用近似几何回退，近似结果不能作为最终成功渲染。
-- 严格签名比较计算后 XML 的几何、祖先变换、marker/use 引用、类别/数据编码、渐变/pattern/clip 参数和文本子元素；只有确认已替换的占位符与背景被排除，素材载荷另行验证。模型模式允许普通形状重绘，但不放宽文本、类别、拓扑、方向或素材要求。
+- 严格签名比较计算后 XML 的几何、祖先变换、marker/use 引用、类别/数据编码、渐变/pattern/clip 参数和文本子元素；只有确认已替换的占位符与背景被排除，素材载荷另行验证。模型模式允许普通形状、内部 ID 和 XML 顺序重绘，但比较科学对象键、标签多重集、类别绑定、显式/归一化端点和方向；启发式节点计数差异只作视觉复核警告。
 - 节点/连线数量、逐角色风格指标和文字布局检查仍含启发式成分；位图内部科学内容必须全分辨率视觉复核。
-- 位图包装 SVG 标为 `raster-only`，只保证自包含和当前 PNG 字节一致，不具备真正矢量可编辑性；案例明确要求可编辑 SVG 时会拒绝仅包装的交付。
+- 位图包装 SVG 标为 `raster-only`，只保证自包含和当前 PNG 字节一致，不具备真正矢量可编辑性；案例明确要求可编辑 SVG 时会拒绝仅包装的交付。动画 GIF 不会静默取首帧；EXIF 方向和可用 ICC 配置在静态位图转码时处理。
