@@ -15,7 +15,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 from series_case import context_report, load_context, scan_files
-from series_core import parse_svg, png_info, read_json, style_lock_prompt, svg_info, sha256_file
+from series_core import parse_svg, image_info, read_json, style_lock_prompt, svg_info, sha256_file
 
 
 def figure_info(path: Path):
@@ -27,7 +27,7 @@ def figure_info(path: Path):
         except Exception as exc:
             return {"error": type(exc).__name__ + ": " + str(exc)}
     try:
-        info = png_info(path)
+        info = image_info(path)
         info["kind"] = "raster"
         return info
     except Exception as exc:
