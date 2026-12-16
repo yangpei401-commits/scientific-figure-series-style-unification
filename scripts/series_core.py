@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter
@@ -29,6 +30,9 @@ XLINK_HREF = "{" + XLINK_NS + "}href"
 ET.register_namespace("", SVG_NS)
 ET.register_namespace("xlink", XLINK_NS)
 ET.register_namespace("inkscape", INKSCAPE_NS)
+
+_RENDERER_CACHE = None
+_ACTIVE_RENDER_DEADLINE = None
 
 SHAPES = {"rect", "circle", "ellipse", "polygon", "path", "line", "polyline", "use", "image"}
 TEXT = {"text", "tspan", "textPath"}
@@ -120,8 +124,14 @@ def read_json(path, default=None):
 def write_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8")
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                             encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def inside(base: Path, relative) -> Path:
@@ -1339,7 +1349,7 @@ def embed_assets(root, assets, figure_name, style, terms, warnings=None):
             continue
         places, placeholders, label_places = [], [], []
         for element, ancestors, own, effective in rows:
-            if not ancestors or element in occupied or any(local(a.tag) in DEFS for a in ancestors):
+            if not ancestors or any(local(a.tag) in DEFS for a in ancestors):
                 continue
             tag = local(element.tag)
             href = element.get("href", element.get(XLINK_HREF, ""))
@@ -1365,8 +1375,15 @@ def embed_assets(root, assets, figure_name, style, terms, warnings=None):
             places = places + placeholders
         else:
             places = placeholders or label_places
+        for element, ancestors in places:
+            if element in occupied:
+                raise ValueError(f"Ambiguous asset mapping in {figure_name}: element matched more than one asset, including {asset['id']}")
         limit = asset.get("count")
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError(f"Asset {asset['id']} count must be a non-negative integer")
         if isinstance(limit, int) and limit >= 0:
+            if len(places) > limit:
+                raise ValueError(f"Asset {asset['id']} matched {len(places)} locations in {figure_name}, exceeding exact count {limit}")
             places = places[:limit]
         for element, ancestors in places:
             parent = ancestors[-1]
@@ -1494,6 +1511,8 @@ def image_info(path):
             small = rgba.copy()
             small.thumbnail((128, 128))
             return {"width": source.width, "height": source.height, "format": source.format,
+                    "animated": bool(getattr(source, "is_animated", False)),
+                    "frames": int(getattr(source, "n_frames", 1)),
                     "sha256": sha256_file(path),
                     "blank": all(low == high for low, high in rgba.getextrema()) or not rgba.getbbox(),
                     "dominant_colors": ["#%02x%02x%02x" % pixel[:3] for pixel, _ in Counter(
@@ -1510,14 +1529,25 @@ def convert_to_png(source, destination):
         if source.resolve() != destination.resolve():
             shutil.copyfile(source, destination)
         return
-    from PIL import Image
+    from PIL import Image, ImageOps
     with Image.open(source) as image:
+        if getattr(image, "is_animated", False):
+            raise ValueError("Animated raster input is unsupported; provide a specific static frame")
+        icc_profile = image.info.get("icc_profile")
+        image = ImageOps.exif_transpose(image)
         if image.mode not in {"RGB", "RGBA"}:
             image = image.convert("RGBA")
-        image.save(destination, format="PNG")
+        save_options = {"format": "PNG"}
+        if icc_profile:
+            save_options["icc_profile"] = icc_profile
+        image.save(destination, **save_options)
 
 
 def _run_renderer(command, timeout=60):
+    if _ACTIVE_RENDER_DEADLINE is not None:
+        timeout = min(timeout, _ACTIVE_RENDER_DEADLINE - time.monotonic())
+        if timeout <= 0:
+            return False, "global rendering deadline exhausted"
     try:
         completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    timeout=timeout, check=False)
@@ -1636,8 +1666,8 @@ def _browser_render(svg_path, png_path, executable, zoom=1.0):
     return True, ""
 
 
-def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True, scale=1.0):
-    """Render an SVG to PNG using an isolated, validated backend. Returns (engine, info, notes)."""
+def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True, scale=1.0, deadline=None):
+    """Render SVG with a verified backend, optional global monotonic deadline and backend caching."""
     svg_path, png_path = Path(svg_path), Path(png_path)
     scale = max(0.1, min(float(scale or 1.0), 8.0))
     png_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1713,15 +1743,28 @@ def render_png(svg_path: Path, png_path: Path, *, allow_geometry_fallback=True, 
     except Exception:
         pass
 
-    for name, action in candidates:
-        result = try_backend(name, action)
-        if result:
-            return result[0], result[1], notes
-    if allow_geometry_fallback:
-        engine, info, extra = geometry_render(svg_path, png_path, scale=scale)
-        if engine:
-            return engine, info, notes + extra
-    return None, None, notes + ["No verified SVG rasterizer available"]
+    global _RENDERER_CACHE, _ACTIVE_RENDER_DEADLINE
+    if _RENDERER_CACHE:
+        candidates.sort(key=lambda item: 0 if item[0] == _RENDERER_CACHE else 1)
+    previous_deadline = _ACTIVE_RENDER_DEADLINE
+    _ACTIVE_RENDER_DEADLINE = deadline
+    try:
+        for name, action in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                notes.append("global rendering deadline exhausted")
+                break
+            result = try_backend(name, action)
+            if result:
+                _RENDERER_CACHE = name
+                return result[0], result[1], notes
+        if allow_geometry_fallback and (deadline is None or time.monotonic() < deadline):
+            engine, info, extra = geometry_render(svg_path, png_path, scale=scale)
+            notes.extend(extra)
+            if engine:
+                return engine, info, notes
+        return None, None, notes + ["No verified SVG rasterizer available within the time budget"]
+    finally:
+        _ACTIVE_RENDER_DEADLINE = previous_deadline
 
 
 def _identity_matrix():
@@ -2163,7 +2206,7 @@ def text_layout_warnings(root, font_report=None):
             area = intersection(left, right)
             if area > 0.08 * min(left[2] * left[3], right[2] * right[3]):
                 warnings.append(f"Text overlap: {left_label} / {right_label}")
-    return list(dict.fromkeys(warnings))[:30]
+    return list(dict.fromkeys(warnings))
 
 
 def style_lock_prompt(style, labels_by_figure=None, extra_rules=None):
