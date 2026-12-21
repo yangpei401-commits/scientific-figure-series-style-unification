@@ -259,22 +259,75 @@ def _digest(value):
 
 def visual_review_targets(root):
     """Serializable per-object/per-connector targets; never an approval decision."""
-    objects = []
-    connectors = []
-    for element, _ancestors, _own, effective in cascade(root):
-        if not is_scientific_element(element, effective):
+    computed = _computed(root)
+    values = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", root.get("viewBox", ""))
+    width, height = (abs(float(values[2])), abs(float(values[3]))) if len(values) == 4 else (1000.0, 1000.0)
+    width, height = max(width, 1.0), max(height, 1.0)
+
+    def endpoints(element):
+        tag = local(element.tag)
+        try:
+            if tag == "line":
+                points = ((float(element.get("x1", "0")), float(element.get("y1", "0"))),
+                          (float(element.get("x2", "0")), float(element.get("y2", "0"))))
+            elif tag in {"polyline", "polygon"}:
+                numbers = [float(value) for value in re.findall(
+                    r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", element.get("points", ""))]
+                vertices = list(zip(numbers[::2], numbers[1::2]))
+                points = (vertices[0], vertices[-1]) if len(vertices) > 1 else None
+            elif tag == "path" and not _value(element, "transform", computed):
+                paths = _flatten_path(element.get("d", ""))
+                vertices = next((part for part in paths if len(part) > 1), None)
+                points = (vertices[0], vertices[-1]) if vertices else None
+            else:
+                points = None
+        except (ValueError, TypeError, IndexError):
+            points = None
+        if not points:
+            return None
+        return [[round(point[0] / width, 4), round(point[1] / height, 4)] for point in points]
+
+    objects, connectors = [], []
+    for element in root.iter():
+        if element.get("data-series-icon"):
             continue
-        connector = connector_key(element)
-        if connector:
-            connectors.append(connector)
+        tag = local(element.tag)
+        role = " ".join(element.get(name, "") for name in ("data-role", "class", "id"))
+        is_connector = tag in {"path", "line", "polyline", "polygon"} and (
+            any(_value(element, name, computed) for name in
+                ("marker-start", "marker-mid", "marker-end", "data-from", "data-to")) or
+            re.search(r"\b(?:edge|connector|arrow|relation)\b", role, re.I))
+        if is_connector:
+            connectors.append({"from": element.get("data-from"), "to": element.get("data-to"),
+                               "marker_start": bool(_value(element, "marker-start", computed)),
+                               "marker_end": bool(_value(element, "marker-end", computed)),
+                               "normalized_endpoints": endpoints(element)})
             continue
-        identity = _object_key(element)
-        if identity:
-            objects.append({"object_key": identity,
-                            "category": element.get("data-category") or element.get("data-series") or
-                                        element.get("data-group") or element.get("data-type"),
-                            "normalized_geometry": geom(element)})
-    return {"labels": scientific_texts(root), "objects": objects, "connectors": connectors}
+        identity = next((element.get(name) for name in
+                         ("data-object", "data-node", "data-label", "data-name", "aria-label", "label")
+                         if element.get(name)), None)
+        is_node = bool(identity) or re.search(r"\b(?:node|step|stage|cell|module|process)\b", role, re.I)
+        if is_node and tag == "g" and not identity:
+            descendant_nodes = [child for child in element.iter() if child is not element and
+                                re.search(r"\b(?:node|step|stage|cell|module|process)\b",
+                                          " ".join(child.get(name, "") for name in ("data-role", "class", "id")), re.I)]
+            if descendant_nodes:
+                continue
+        if is_node and (tag in SHAPE_TAGS or identity or tag == "g"):
+            geometry = {name: _value(element, name, computed) for name in GEOMETRY_ATTRS
+                        if _value(element, name, computed) is not None}
+            if not geometry and tag == "g":
+                child_shape = next((child for child in element.iter() if local(child.tag) in SHAPE_TAGS), None)
+                if child_shape is not None:
+                    geometry = {name: _value(child_shape, name, computed) for name in GEOMETRY_ATTRS
+                                if _value(child_shape, name, computed) is not None}
+            if geometry or identity:
+                objects.append({"object_key": identity or f"anonymous-{tag}-{_digest(geometry)[:12]}",
+                                "review_locator": element.get("id"),
+                                "category": element.get("data-category") or element.get("data-series") or
+                                            element.get("data-group") or element.get("data-type"),
+                                "geometry": geometry})
+    return {"labels": svg_info(root).get("labels", []), "objects": objects, "connectors": connectors}
 
 
 def integrity_report(original_root, output_root, assets=(), terms=None, mode="strict"):
