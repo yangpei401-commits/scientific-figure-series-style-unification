@@ -13,7 +13,8 @@ from science_integrity import integrity_report
 
 
 def reconstruct_editable_svg(*, source_svg, baseline_svg, model_raster, output_svg,
-                              assets=(), terms=None, base_style=None, recipe=None):
+                              assets=(), terms=None, base_style=None, recipe=None,
+                              aspect_tolerance=0.03):
     source_svg, baseline_svg = Path(source_svg), Path(baseline_svg)
     model_raster, output_svg = Path(model_raster), Path(output_svg)
     raster = image_info(model_raster)
@@ -21,23 +22,31 @@ def reconstruct_editable_svg(*, source_svg, baseline_svg, model_raster, output_s
         raise ValueError("Model raster is blank")
     if not raster.get("width") or not raster.get("height"):
         raise ValueError("Model raster dimensions are unavailable")
+    if recipe is not None and not isinstance(recipe, dict):
+        raise ValueError("Vector reconstruction recipe must be an object")
+    tolerance = float(aspect_tolerance)
+    if recipe and "aspect_tolerance" in recipe:
+        tolerance = recipe.get("aspect_tolerance")
+    if (not isinstance(tolerance, (int, float)) or isinstance(tolerance, bool)
+            or tolerance < 0 or tolerance > 0.25):
+        raise ValueError("aspect_tolerance must be between 0 and 0.25")
     source_root = parse_svg(source_svg.read_bytes())
     baseline_root = parse_svg(baseline_svg.read_bytes())
     source_info = svg_info(source_root)
     if source_info.get("width") and source_info.get("height"):
         expected_ratio = float(source_info["width"]) / float(source_info["height"])
         actual_ratio = raster["width"] / raster["height"]
-        if expected_ratio > 0 and abs(actual_ratio / expected_ratio - 1.0) > 0.03:
+        if expected_ratio > 0 and abs(actual_ratio / expected_ratio - 1.0) > tolerance:
             raise ValueError(f"Model raster aspect ratio differs from source: {actual_ratio:.5f} vs {expected_ratio:.5f}")
-    if recipe is not None and not isinstance(recipe, dict):
-        raise ValueError("Vector reconstruction recipe must be an object")
     if recipe:
         forbidden = {"geometry", "labels", "terms", "topology", "nodes", "edges", "assets", "viewBox", "width", "height"}
         supplied = set(recipe.get("style", recipe)) if isinstance(recipe.get("style", recipe), dict) else set()
         if supplied & forbidden:
             raise ValueError("Vector reconstruction recipe may only contain visual style fields")
+        style_fields = {k: v for k, v in (recipe.get("style", recipe) if isinstance(recipe.get("style", recipe), dict) else {}).items()
+                        if k != "aspect_tolerance"}
         merged = dict(base_style or {})
-        merged.update(recipe.get("style", recipe))
+        merged.update(style_fields)
         style = normalize_style(merged, reference_info=svg_info(baseline_root))
         paint_svg(baseline_root, style)
     baseline_root.set("data-editability", "editable-vector")
