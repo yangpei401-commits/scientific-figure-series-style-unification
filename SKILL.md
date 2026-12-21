@@ -79,6 +79,8 @@ python3 /skills/weekly-skill/scripts/unify_svg_series.py /input_new /app/output 
   --assets-map /app/output/reusable_assets_map.json
 ```
 
+`style` 可显式给出 `linecap`、`linejoin`、`dasharray`、`opacity`、`font_style`、`letter_spacing`、`text_anchor` 等字段；参考图为位图时脚本会用主色推断角色提示，但仍把参考图作为模型风格证据，不把颜色推断当作科学内容或精确字体证据。
+
 ## Step 3 — 逐图真实模型调用
 
 详细记录格式见 `references/style-lock-and-imagegen-protocol.md`。
