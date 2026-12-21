@@ -187,28 +187,36 @@ def field_alias_value(field, result, out):
         return result.get("style_config")
     if norm in {"reusableassetsmap", "assetmapping", "assetmap", "assetsmap", "assetsconfig", "assetsconfigpath"}:
         return result.get("asset_mapping")
-    if norm in {"files", "outputs", "outputfiles", "deliverables", "artifacts", "requiredfiles", "filelist"}:
+    if norm in {"files", "outputs", "outputfiles", "deliverables", "artifacts", "requiredfiles", "filelist",
+                "generatedfiles", "generatedartifacts", "outputartifacts"}:
         return result.get("files")
     if norm in {"figures", "images", "panels", "unifiedfigures"}:
         return result.get("figures")
-    if norm in {"figurefiles", "imagefiles", "outputimages"}:
+    if norm in {"figurefiles", "imagefiles", "outputimages", "generatedfigures", "generatedimages",
+                "unifiedimages", "previewfiles", "previews"}:
         return result.get("image_files")
     if norm in {"metrics", "qualitymetrics", "checks"}:
         return result.get("metrics")
-    if norm in {"warnings", "limitations", "notes", "issues", "errors"}:
+    if norm in {"warnings", "limitations", "notes", "issues", "errors", "caveats"}:
         return result.get("warnings")
-    if norm in {"stylelockprompt", "prompt", "generationprompt"}:
+    if norm in {"stylelockprompt", "prompt", "generationprompt", "imagegenerationprompt", "styleprompt"}:
         return result.get("style_lock_prompt")
-    if norm in {"outputcontract", "contract"}:
+    if norm in {"outputcontract", "contract", "deliverablecontract"}:
         return result.get("output_contract")
-    if norm in {"resources", "environment", "tools"}:
+    if norm in {"resources", "environment", "tools", "toolresources", "runtime"}:
         return result.get("resources")
-    if norm in {"assets", "assetindex", "assetlist"}:
+    if norm in {"assets", "assetindex", "assetlist", "assetsindex", "assetinventory"}:
         return result.get("assets_index")
-    if norm in {"summary", "description"}:
+    if norm in {"summary", "description", "overview", "abstract"}:
         return result.get("summary")
-    if norm in {"caseid"}:
-        return result.get("case_id")
+    if norm in {"imagegenerationjobs", "jobs", "generationjobs"}:
+        return result.get("image_generation_jobs")
+    if norm in {"audit", "auditreport", "auditresult", "auditlog"}:
+        return result.get("audit_report")
+    if norm in {"styleguide", "styleconfigfile", "styleconfigpath", "styledocument"}:
+        return result.get("style_config")
+    if norm in {"assetmappingpath", "assetmappingfile", "assetmapfile", "reusableassetsfile"}:
+        return result.get("asset_mapping")
     return None
 
 
@@ -548,7 +556,7 @@ def output_file_manifest(out, files):
     return manifest
 
 
-def image_generation_jobs(ctx, figure_meta, figures_payload):
+def image_generation_jobs(ctx, figure_meta, figures_payload, out):
     payload_by_source = {str(row.get("source")): row for row in figures_payload}
     jobs = []
     reference = ctx.get("reference")
@@ -582,16 +590,19 @@ def image_generation_jobs(ctx, figure_meta, figures_payload):
             if value is not None:
                 declared_labels.append(str(value))
         labels = list(dict.fromkeys(declared_labels + source_labels)) if declared_labels else source_labels
-        try:
-            review_targets = visual_review_targets(parse_svg(inside(out, output).read_bytes()))
-        except Exception:
-            review_targets = {"labels": [], "objects": [], "connectors": []}
+        baseline_svg_rel = meta.get("svg") or (output if str(output).lower().endswith(".svg") else None)
+        review_targets = {}
+        if baseline_svg_rel:
+            baseline_svg_path = inside(out, baseline_svg_rel)
+            if baseline_svg_path.is_file():
+                review_targets = visual_review_targets(parse_svg(baseline_svg_path.read_bytes()))
         labels = list(dict.fromkeys(labels + review_targets.get("labels", [])))
         base_prompt = style_lock_prompt(ctx["style"], {source: labels}, extra_rules=[
-            "Use only the listed assets and preserve their exact count.",
+            "Edit the deterministic_baseline attachment; keep its canvas, geometry and every scientific label.",
+            "Use only the listed assets and preserve their exact count and target object.",
             "Preserve the listed canvas, node count, connector count, direction and every label verbatim.",
             "Return editable SVG when supported; otherwise return a non-blank lossless PNG with the same aspect ratio for vector derivation.",
-            "Do not return instructions or an unchanged input copy.",
+            "Do not crop, add watermarks, add text, replace labels, or return instructions or an unchanged input copy.",
         ])
         job = {
             "job_id": job_id, "source": source, "kind": meta.get("kind"),
@@ -600,12 +611,15 @@ def image_generation_jobs(ctx, figure_meta, figures_payload):
             "deterministic_baseline": output, "preview": meta.get("png"), "reference": reference,
             "additional_references": additional_references,
             "assets": relevant_assets, "asset_requirements": relevant_assets,
+            "asset_placements": payload.get("asset_details", []),
             "canvas": {name: summary.get(name) for name in ("viewBox", "width", "height")},
             "width": summary.get("width"), "height": summary.get("height"), "viewBox": summary.get("viewBox"),
             "labels": labels, "node_count": summary.get("node_count"), "edge_count": summary.get("edge_count"),
             "direction": summary.get("direction"),
             "scientific_constraints": {"labels": labels, "node_count": summary.get("node_count"),
                                        "edge_count": summary.get("edge_count"), "direction": summary.get("direction")},
+            "reference_roles": {"source": "source", "style_reference": "style_reference",
+                                "deterministic_baseline": "deterministic_baseline", "assets": "asset"},
             "style_lock": ctx["style"], "terms": ctx.get("terms", {}),
             "state": "PREPARED", "status": "PREPARED", "model_invocation_required": True,
             "next_action": "invoke_native_image_tool_or_declared_cli",
@@ -656,7 +670,7 @@ def image_generation_summary(ctx, figure_meta, record=None, figures_payload=None
                                      explicitly_required(ctx.get("case", {})) or
                                      any(item.get("kind") == "raster" for item in figure_meta))
     calls = list((record or {}).get("calls", [])) if isinstance(record, dict) else []
-    jobs = list(jobs if jobs is not None else image_generation_jobs(ctx, figure_meta, figures_payload or [])) if required else []
+    jobs = list(jobs if jobs is not None else image_generation_jobs(ctx, figure_meta, figures_payload or [], out)) if required else []
     payload_by_source = {str(row.get("source")): row for row in figures_payload or []}
     accepted = []
     awaiting_review = []
