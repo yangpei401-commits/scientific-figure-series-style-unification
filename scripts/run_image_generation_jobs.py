@@ -206,7 +206,8 @@ def main(argv=None):
                             source_svg=input_path, baseline_svg=inside(out, baseline_rel),
                             model_raster=raster_path, output_svg=candidate_path,
                             assets=job.get("asset_requirements", job.get("assets")), terms=job.get("terms", {}),
-                            base_style=job.get("style_lock", {}), recipe=recipe)
+                            base_style=job.get("style_lock", {}), recipe=recipe,
+                            aspect_tolerance=job.get("aspect_tolerance", 0.03))
                         call["model_raster_candidate"] = raster_path.relative_to(candidates).as_posix()
                         call["model_raster_sha256"] = reconstruction["model_raster_sha256"]
                         call["vector_reconstruction"] = reconstruction
