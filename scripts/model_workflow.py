@@ -183,8 +183,10 @@ def materialize_job_attachments(job, work_dir, base=None):
 
 
 def build_model_prompt(job):
-    lines = [job.get("prompt", ""), "Preserve the exact scientific content and the requested canvas.",
-             "Do not invent labels, quantities, nodes, arrows, icons or annotations."]
+    lines = [job.get("prompt", ""),
+             "Edit the deterministic_baseline attachment rather than inventing a new composition.",
+             "Preserve the exact scientific content, canvas and the original label coordinates.",
+             "Do not invent labels, quantities, nodes, arrows, icons or annotations; do not crop or add a watermark."]
     labels = job.get("labels") or []
     if labels:
         lines.append("Exact labels, numbers and units: " + json.dumps(labels, ensure_ascii=False))
@@ -198,13 +200,18 @@ def build_model_prompt(job):
         lines.append("Scientific object identities, categories and connector endpoints: " +
                      json.dumps(scientific_targets, ensure_ascii=False, sort_keys=True))
     requirements = job.get("asset_requirements", [])
+    placements = {str(item.get("asset")): item.get("matched_tag") for item in job.get("asset_placements", [])
+                  if isinstance(item, dict) and item.get("asset")}
     for asset in requirements:
         lines.append(json.dumps({"object": asset.get("target_object", asset.get("id")),
                                  "asset_id": asset.get("id"), "attachment_role": "asset",
                                  "exact_count_per_figure": asset.get("count"),
+                                 "baseline_match": placements.get(str(asset.get("id"))),
                                  "scope": asset.get("series_scope", [])}, ensure_ascii=False))
     if requirements:
         lines.append("Use each supplied asset for its mapped object and exact count; do not substitute a lookalike.")
+    if job.get("reference_roles"):
+        lines.append("Reference roles: " + json.dumps(job.get("reference_roles"), ensure_ascii=False, sort_keys=True))
     lines.append("Style lock: " + json.dumps(job.get("style_lock", {}), ensure_ascii=False, sort_keys=True))
     return "\n".join(line for line in lines if line)
 
