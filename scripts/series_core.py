@@ -904,13 +904,13 @@ def normalize_style(raw_style, reference_info=None, task_text="", warnings=None)
         return fallback
 
     # Explicit role dictionaries may be nested; flatten_fields also exposes keys.
+    ref = reference_info or {}
     primary = pick("primary primarycolor main maincolor theme theme color primaryfill", palette[0] if palette else None)
     secondary = pick("secondary secondarycolor auxiliary secondaryfill", palette[1] if len(palette) > 1 else None)
-    accent = pick("accent accentcolor highlight highlightcolor emphasis key", palette[2] if len(palette) > 2 else primary)
+    accent = pick("accent accentcolor highlight highlightcolor emphasis key", palette[2] if len(palette) > 2 else ref.get("accent", primary))
     text_color = pick("text textcolor fontcolor textfill labelcolor foreground ink", palette[3] if len(palette) > 3 else None)
     background = pick("background backgroundcolor backgroundfill canvas canvascolor canvasbackground bg bgcolor",
                       palette[4] if len(palette) > 4 else None)
-    ref = reference_info or {}
     if not primary:
         primary = ref.get("node_stroke") or ref.get("edge") or "#245276"
     if not secondary:
@@ -934,6 +934,15 @@ def normalize_style(raw_style, reference_info=None, task_text="", warnings=None)
                      ref.get("font_size", "16"))
     title_size = pick("titlefontsize titlesize headingfontsize headingsize", "")
     font_weight = pick("fontweight typographyweight weight", "")
+    font_style = pick("fontstyle typeface style italic", "")
+    linecap = pick("linecap strokelinecap cap", "")
+    linejoin = pick("linejoin strokelinejoin join", "")
+    dasharray = pick("dasharray strokedasharray linedash dash", "")
+    fill_opacity = pick("fillopacity", "")
+    stroke_opacity = pick("strokeopacity", "")
+    opacity = pick("opacity", "")
+    letter_spacing = pick("letterspacing tracking", "")
+    text_anchor = pick("textanchor anchor", "")
     default_palette = [primary, node_fill, accent, text_color]
     if background and not is_transparent(background):
         default_palette.append(background)
@@ -958,6 +967,15 @@ def normalize_style(raw_style, reference_info=None, task_text="", warnings=None)
         "font_size": str(font_size),
         "title_size": str(title_size),
         "font_weight": str(font_weight),
+        "font_style": str(font_style),
+        "linecap": str(linecap),
+        "linejoin": str(linejoin),
+        "dasharray": str(dasharray),
+        "fill_opacity": str(fill_opacity),
+        "stroke_opacity": str(stroke_opacity),
+        "opacity": str(opacity),
+        "letter_spacing": str(letter_spacing),
+        "text_anchor": str(text_anchor),
         "colors": {
             "primary": normalize_color(primary),
             "secondary": normalize_color(node_fill),
@@ -1124,6 +1142,17 @@ def paint_svg(root, style, *, icon=False, warnings=None):
         else:
             element.set("stroke", style["edge_color"] if edge else style["node_stroke"])
             element.set("stroke-width", style["edge_width"] if edge else style["stroke_width"])
+        if tag not in TEXT and role not in {"data_mark", "legend"}:
+            for out_name, style_key in (("stroke-linecap", "linecap"), ("stroke-linejoin", "linejoin"),
+                                        ("stroke-dasharray", "dasharray")):
+                if style.get(style_key):
+                    element.set(out_name, style[style_key])
+        if style.get("fill_opacity") and (tag in TEXT or role not in {"data_mark", "legend"}):
+            element.set("fill-opacity", style["fill_opacity"])
+        if style.get("stroke_opacity") and (tag in TEXT or role not in {"data_mark", "legend"}):
+            element.set("stroke-opacity", style["stroke_opacity"])
+        if style.get("opacity") and role not in {"data_mark", "legend"}:
+            element.set("opacity", style["opacity"])
         if tag in TEXT:
             role_text = element_role(element)
             title = bool(re.search(r"title|heading|header|caption|标题|题名", role_text)) or bool(
@@ -1144,6 +1173,12 @@ def paint_svg(root, style, *, icon=False, warnings=None):
                 element.set("font-weight", style["font_weight"])
             elif effective.get("font-weight"):
                 element.set("font-weight", effective["font-weight"])
+            if style.get("font_style"):
+                element.set("font-style", style["font_style"])
+            if style.get("letter_spacing"):
+                element.set("letter-spacing", style["letter_spacing"])
+            if style.get("text_anchor"):
+                element.set("text-anchor", style["text_anchor"])
     if not icon and not has_background and not is_transparent(style.get("background")):
         x, y, width, height = svg_box(root)
         if width > 0 and height > 0:
@@ -1354,8 +1389,9 @@ def embed_assets(root, assets, figure_name, style, terms, warnings=None):
             tag = local(element.tag)
             href = element.get("href", element.get(XLINK_HREF, ""))
             names = [element.get(k, "") for k in (
-                "id", "data-asset", "data-icon", "data-asset-id", "data-node", "data-label",
-                "data-name", "data-key", "aria-label", "role", "{http://www.inkscape.org/namespaces/inkscape}label")]
+                "id", "data-asset", "data-icon", "data-asset-id", "data-series-icon", "data-asset-name",
+                "data-node", "data-label", "data-name", "data-key", "aria-label", "role",
+                "{http://www.inkscape.org/namespaces/inkscape}label")]
             names.extend(v for k, v in element.items() if local(k) == "label")
             names.extend(element.get("class", "").split())
             names.extend(re.sub(r"^(?:icon|asset|node|placeholder|object)[-_ ]+", "", v, flags=re.I) for v in list(names))
