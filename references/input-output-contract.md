@@ -47,9 +47,9 @@
 - 线宽：`stroke_width` / `strokeWidth` / `line_width` / `lineWidth` / `node_width`，`edge_width` / `edgeWidth`；
 - 背景：`background` / `background_color` / `canvas_background`。
 
-若没有结构化样式文件，脚本会从矢量参考图提取主要文字色、节点填充/描边、连线色、字体与线宽，并从 `task.md` 中的十六进制色值与字体描述补充。位图参考只记录尺寸、哈希和观察到的主色，作为模型风格证据，不把颜色频率直接猜成科学角色。多参考图分别物化为附件。
+若没有结构化样式文件，脚本会从矢量参考图提取主要文字色、节点填充/描边、连线色、字体与线宽，并从 `task.md` 中的十六进制色值与字体描述补充。位图参考记录尺寸、哈希和观察到的主色，并可用主色给出 `text/node_fill/node_stroke/edge/accent` 的颜色角色提示；这只是风格推断，不把颜色频率直接当成科学角色或精确字体证据。多参考图分别物化为附件。
 
-普通节点使用统一填充/描边；`data-role` / 语义角色标记为数据系列、图例、色阶或坐标轴的元素保留数据驱动颜色。显式 `data-category`、`data-series`、`data-group`、`data-type` 等类别键在整个系列中映射到稳定的 `category_colors`；复用时旧映射优先保留，新增类别只分配未使用颜色。复杂开放路径只有在角色或简单连线几何支持时才归为 connector；图标、数据曲线和科学符号不按开放路径一律归类。
+普通节点使用统一填充/描边；`data-role` / 语义角色标记为数据系列、图例、色阶或坐标轴的元素保留数据驱动颜色。显式 `data-category`、`data-series`、`data-group`、`data-type` 等类别键在整个系列中映射到稳定的 `category_colors`；复用时旧映射优先保留，新增类别只分配未使用颜色。复杂开放路径只有在角色或简单连线几何支持时才归为 connector；图标、数据曲线和科学符号不按开放路径一律归类。样式文件还可声明 `linecap`、`linejoin`、`dasharray`、`fill_opacity`、`stroke_opacity`、`opacity`、`font_style`、`letter_spacing`、`text_anchor`，用于统一线型、透明度和排版细节。
 
 需要覆盖样式时，在 `/app/work/style_override.json` 写一个合法 JSON，例如：
 
