@@ -575,6 +575,47 @@ def extract_style_raw(case, base, files, style_arg=None):
     return merged, sources, warnings
 
 
+def infer_raster_reference_style(colors):
+    """Map dominant raster colors into the same role hints used by SVG references."""
+    def rgb(value):
+        text = str(value or "").strip().lstrip("#")
+        if len(text) == 3:
+            text = "".join(ch * 2 for ch in text)
+        if len(text) != 6:
+            return None
+        try:
+            return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            return None
+
+    def luminance(color):
+        red, green, blue = color
+        return (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255.0
+
+    def saturation(color):
+        high, low = max(color), min(color)
+        return 0.0 if high == 0 else (high - low) / high
+
+    colors = [value for value in dict.fromkeys(str(c) for c in colors or []) if rgb(value)]
+    if not colors:
+        return {}
+    ordered = sorted(colors, key=lambda value: luminance(rgb(value)))
+    darkest = ordered[0]
+    lightest = ordered[-1]
+    background = lightest if luminance(rgb(lightest)) >= 0.85 else None
+    text = darkest
+    remaining = [value for value in ordered if value not in {text, background}]
+    accent = max(remaining or [text], key=lambda value: saturation(rgb(value)))
+    fill_candidates = [value for value in remaining if value != accent]
+    node_fill = min(fill_candidates or [lightest], key=lambda value: abs(luminance(rgb(value)) - 0.82))
+    node_stroke = min(remaining or [text], key=lambda value: abs(luminance(rgb(value)) - 0.35))
+    result = {"text": text, "node_stroke": node_stroke, "node_fill": node_fill,
+              "edge": node_stroke, "accent": accent}
+    if background:
+        result["background"] = background
+    return result
+
+
 def extract_reference_style(root):
     from collections import Counter
     info = svg_info(root)
@@ -1551,7 +1592,8 @@ def load_context(base, *, case_arg=None, output_arg=None, style_arg=None, assets
                                   "height": raster_reference.get("height"),
                                   "observed_colors": raster_reference.get("dominant_colors", []),
                                   "sha256": raster_reference.get("sha256"),
-                                  "role_inference": "not_attempted; raster reference is model style evidence"}
+                                  "role_inference": "dominant-color role hints only; raster reference remains model style evidence"}
+                reference_info.update(infer_raster_reference_style(raster_reference.get("dominant_colors", [])))
                 if raster_reference.get("animated"):
                     raise ValueError("Animated raster style references require a static frame")
         except Exception as exc:
